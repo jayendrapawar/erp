@@ -65,7 +65,9 @@ describe('Reports → Pickers (integration)', { skip: !harnessEnabled() && 'set 
     assert.deepEqual([by.pk2.pairs, by.pk2.sets, by.pk2.payPaise], [6, 1, 6 * 25])
     assert.deepEqual([by[NO_PICKER].name, by[NO_PICKER].pairs, by[NO_PICKER].payPaise], ['No picker named', 3, 0])
     assert.equal(r.rows.at(-1)?.pickerId, NO_PICKER) // always last
-    assert.deepEqual(r.totals, { bills: 4, pairs: 28, sets: 3, payPaise: 12 * 25 + 7 * 30 + 6 * 25 })
+    // Cut size: Vikram's 6–10 (5 pairs, not a 6x9 set) + the no-picker bill's 6/7/8 (3 pairs).
+    assert.deepEqual(r.totals, { bills: 4, pairs: 28, sets: 3, cutPairs: 8, cutLines: 2, payPaise: 12 * 25 + 7 * 30 + 6 * 25 })
+    assert.deepEqual([by.pk1.cutPairs, by.pk1.cutLines, by.pk2.cutPairs], [5, 1, 0])
     assert.deepEqual(r.divisions, ['Sparx', 'Flite PU'])
     assert.equal(r.bills, undefined) // the all-pickers answer carries no bill list
   })

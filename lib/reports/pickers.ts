@@ -8,9 +8,10 @@
 // Two or more pickers (owner, 10 Dec 2026; lib/orders/picker-splits.ts): each helper gets the pairs
 // typed for him, the main picker the rest; divisions are shared out in the same proportion; sets stay
 // with the main picker (boxes are not scanned per person).
-// Sets: the bill's scanned boxes per article + colour matched to Master → Sets with the pick list's
-// rule (setLabel: exactly a set or a whole multiple of it). Boxes typed by hand have no size, so
-// they never make a set.
+// Sets: the bill's scanned boxes per article + colour matched to Master → Sets (setCount: exactly a
+// set or a whole multiple of it, or a set with sizes swapped for a short size, owner 13 Dec 2026).
+// Every other article + colour with sizes is cut size (pairs + lines). Boxes typed by hand have no
+// size: neither. Sets and cut size stay with the main picker on a shared bill.
 // ONE query per screen load; the totals are worked out here from that one answer.
 
 import { sql } from 'drizzle-orm'
@@ -27,18 +28,18 @@ export interface PickerBill {
   billId: number; billNo: string; billDate: string; orderNumber: string; party: string; picker: string; direct: boolean
   /** The other pickers on a shared bill, by name (empty when he picked it alone). */
   with: string[]
-  pairs: number; sets: number; ratePaise: number; payPaise: number
+  pairs: number; sets: number; cutPairs: number; cutLines: number; ratePaise: number; payPaise: number
 }
 export interface PickerRow {
   /** User id, or NO_PICKER for bills that name nobody. */
   pickerId: string; name: string
-  bills: number; pairs: number; sets: number; payPaise: number
+  bills: number; pairs: number; sets: number; cutPairs: number; cutLines: number; payPaise: number
   /** Pairs by division ('' = no division in the master). */
   divisions: Record<string, number>
 }
 export interface PickerReport {
   rows: PickerRow[]
-  totals: { bills: number; pairs: number; sets: number; payPaise: number }
+  totals: { bills: number; pairs: number; sets: number; cutPairs: number; cutLines: number; payPaise: number }
   divisions: string[]
   rates: RateStep[]
   /** Only when one picker was asked for. */
@@ -97,22 +98,60 @@ async function load(db: DbOrTx, r: DateRange, pickerId: string): Promise<Raw> {
   return j ?? { bills: [], divs: [], splits: [], sizes: [], sets: [], names: {}, rate: null }
 }
 
-/** Sets in one bill: each article + colour whose scanned sizes are exactly a set (or k of it) counts k. */
-export function setsInBill(sizes: Array<{ code: string; colour: string; size: string; n: number }>, sets: readonly PrintSet[]): number {
+/** What one bill's boxes were picked as (owner, 13 Dec 2026). */
+export interface PickedKinds { sets: number; cutPairs: number; cutLines: number }
+
+/**
+ * How many of a set one article + colour's picked sizes make (0 = not a set). Pure.
+ * 1. Exactly the set, or a whole multiple of it (the pick list's rule, setLabel).
+ * 2. A set with sizes swapped because a size ran short (owner, 13 Dec 2026: when size 8 of a 6x10
+ *    set is short the picker doubles 7 or 9 instead): same pairs as k sets, only the set's sizes,
+ *    and every size of the set has at least k pairs (one per set). When two sets fit, the bigger wins.
+ */
+export function setCount(group: ReadonlyMap<string, number>, sets: readonly PrintSet[]): number {
+  const label = setLabel(new Map(group), sets) // "<set name> - <k>"
+  const m = label ? / - (\d+)$/.exec(label) : null
+  if (m) return Number(m[1])
+  const total = [...group.values()].reduce((t, q) => t + q, 0)
+  let best: { k: number; pairs: number } | null = null
+  for (const set of sets) {
+    const want = new Map(Object.entries(set.quantities).map(([sz, q]) => [sz.trim(), Number(q)] as const).filter(([, q]) => q > 0))
+    const pairs = [...want.values()].reduce((t, q) => t + q, 0)
+    if (want.size < 2 || pairs <= 0 || total % pairs !== 0) continue
+    const k = total / pairs
+    if (k < 1 || [...group.keys()].some((sz) => !want.has(sz))) continue
+    if ([...want.keys()].some((sz) => (group.get(sz) ?? 0) < k)) continue
+    if (!best || pairs > best.pairs) best = { k, pairs }
+  }
+  return best?.k ?? 0
+}
+
+/**
+ * One bill's scanned boxes per article + colour: sets (setCount) and cut size (every other article
+ * + colour with sizes: its pairs, and how many such lines). Boxes typed by hand have no size, so
+ * they are neither. Pure.
+ */
+export function pickedKinds(sizes: ReadonlyArray<{ code: string; colour: string; size: string; n: number }>, sets: readonly PrintSet[]): PickedKinds {
   const groups = new Map<string, Map<string, number>>()
   for (const s of sizes) {
-    const k = `${s.code}|${s.colour}`
+    const k = `${s.code}|${s.colour}`, sz = String(s.size).trim()
     const g = groups.get(k) ?? new Map<string, number>()
-    g.set(s.size, (g.get(s.size) ?? 0) + Number(s.n))
+    g.set(sz, (g.get(sz) ?? 0) + Number(s.n))
     groups.set(k, g)
   }
-  let total = 0
+  const out: PickedKinds = { sets: 0, cutPairs: 0, cutLines: 0 }
   for (const g of groups.values()) {
-    const label = setLabel(g, sets) // "<set name> - <k>"
-    const m = label ? / - (\d+)$/.exec(label) : null
-    if (m) total += Number(m[1])
+    const k = setCount(g, sets)
+    if (k > 0) { out.sets += k; continue }
+    out.cutPairs += [...g.values()].reduce((t, q) => t + q, 0)
+    out.cutLines += 1
   }
-  return total
+  return out
+}
+
+/** Sets in one bill (pickedKinds().sets). */
+export function setsInBill(sizes: Array<{ code: string; colour: string; size: string; n: number }>, sets: readonly PrintSet[]): number {
+  return pickedKinds(sizes, sets).sets
 }
 
 export interface BillShare { pickerId: string | null; main: boolean; pairs: number; divisions: Record<string, number>; others: Array<string | null> }
@@ -172,20 +211,21 @@ export async function pickerReport(db: DbOrTx, r: DateRange, pickerId = '', opts
       const key = sh.pickerId ?? NO_PICKER
       // One picker asked for: only his share (a shared bill also names the others).
       if (pid !== '' && key !== pid) continue
-      const sets = sh.main ? setsInBill(sizesByBill.get(id) ?? [], raw.sets) : 0
-      const row = rows.get(key) ?? { pickerId: key, name: nameOf(sh.pickerId), bills: 0, pairs: 0, sets: 0, payPaise: 0, divisions: {} }
-      row.bills += 1; row.pairs += sh.pairs; row.sets += sets; row.payPaise += sh.pairs * ratePaise
+      const kinds = sh.main ? pickedKinds(sizesByBill.get(id) ?? [], raw.sets) : { sets: 0, cutPairs: 0, cutLines: 0 }
+      const row = rows.get(key) ?? { pickerId: key, name: nameOf(sh.pickerId), bills: 0, pairs: 0, sets: 0, cutPairs: 0, cutLines: 0, payPaise: 0, divisions: {} }
+      row.bills += 1; row.pairs += sh.pairs; row.sets += kinds.sets; row.cutPairs += kinds.cutPairs; row.cutLines += kinds.cutLines; row.payPaise += sh.pairs * ratePaise
       for (const [dv, q] of Object.entries(sh.divisions)) row.divisions[dv] = (row.divisions[dv] ?? 0) + q
       rows.set(key, row)
       countedBills.add(id)
       if (withBills) bills.push({ billId: id, billNo: b.billNo, billDate: b.billDate, orderNumber: b.orderNumber, party: b.party, picker: row.name, direct: b.source === 'direct',
-        with: sh.others.map(nameOf), pairs: sh.pairs, sets, ratePaise, payPaise: sh.pairs * ratePaise })
+        with: sh.others.map(nameOf), pairs: sh.pairs, ...kinds, ratePaise, payPaise: sh.pairs * ratePaise })
     }
   }
   const list = [...rows.values()].sort((a, b) => (a.pickerId === NO_PICKER ? 1 : b.pickerId === NO_PICKER ? -1 : b.pairs - a.pairs || a.name.localeCompare(b.name)))
   const order = ['Sparx', 'Flite PU', 'Flite EVA', 'Bahamas']
   const divisions = [...allDivs].sort((a, b) => (a === '' ? 1 : b === '' ? -1 : (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99) || a.localeCompare(b)))
-  const sum = list.reduce((t, x) => ({ bills: t.bills + x.bills, pairs: t.pairs + x.pairs, sets: t.sets + x.sets, payPaise: t.payPaise + x.payPaise }), { bills: 0, pairs: 0, sets: 0, payPaise: 0 })
+  const sum = list.reduce((t, x) => ({ bills: t.bills + x.bills, pairs: t.pairs + x.pairs, sets: t.sets + x.sets, cutPairs: t.cutPairs + x.cutPairs, cutLines: t.cutLines + x.cutLines, payPaise: t.payPaise + x.payPaise }),
+    { bills: 0, pairs: 0, sets: 0, cutPairs: 0, cutLines: 0, payPaise: 0 })
   // A shared bill is one bill in the total, though each of its pickers counts it.
   const totals = { ...sum, bills: countedBills.size }
   return { rows: list, totals, divisions, rates, ...(withBills ? { bills: bills.reverse() } : {}) }

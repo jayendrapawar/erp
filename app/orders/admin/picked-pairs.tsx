@@ -4,6 +4,8 @@
 // picked — no packing queue, no assigning (pickers pick from the printed order and the biller names
 // them on the bill, 7 Dec 2026). Pairs = pairs on the ACTIVE bills that name the picker, by bill date
 // (lib/reports/pickers.ts, the same figures as Reports → Pickers; pay stays in Reports).
+// Sets and cut size (owner, 13 Dec 2026): per article + colour on the bill, a set (also one with a
+// size swapped for a short size) or cut size — "42 / 11" = 42 pairs in 11 article-colour lines.
 // Requests: 1 when the tab opens or the period changes (GET /api/reports?view=pickers, 1 query),
 // 1 more when a picker's row is opened for its bills. Nothing polls; Refresh asks again.
 
@@ -75,10 +77,11 @@ export function PickedPairs() {
 
       {data && (
         <div className={`space-y-4 transition-opacity ${loading ? 'opacity-60' : ''}`}>
-          <div className="grid grid-cols-3 gap-2 sm:gap-3">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
             <Stat label="Pairs picked" value={n(data.totals.pairs)} sub={`${n(pickers)} ${pickers === 1 ? 'picker' : 'pickers'}`} />
             <Stat label="Bills" value={n(data.totals.bills)} sub="orders and direct bills" />
-            <Stat label="Sets" value={n(data.totals.sets)} sub="as on the pick list" />
+            <Stat label="Sets" value={n(data.totals.sets)} sub="sizes swapped still count" />
+            <Stat label="Cut size" value={`${n(data.totals.cutPairs)} pairs`} sub={`${n(data.totals.cutLines)} article-colour ${data.totals.cutLines === 1 ? 'line' : 'lines'}`} />
           </div>
 
           <section className={card}>
@@ -91,6 +94,7 @@ export function PickedPairs() {
                     <th className="px-3 py-2 text-right font-semibold">Pairs</th>
                     <th className="px-3 py-2 text-right font-semibold">Bills</th>
                     <th className="px-3 py-2 text-right font-semibold">Sets</th>
+                    <th className="px-3 py-2 text-right font-semibold" title="Pairs / article-colour lines">Cut size</th>
                     {data.divisions.map((d) => <th key={d || 'other'} className="hidden px-3 py-2 text-right font-semibold sm:table-cell">{divisionLabel(d)}</th>)}
                   </tr></thead>
                   <tbody className="tabular-nums">
@@ -108,11 +112,12 @@ export function PickedPairs() {
                             <td className="px-3 py-2.5 text-right text-base font-bold">{n(r.pairs)}</td>
                             <td className="px-3 py-2.5 text-right">{n(r.bills)}</td>
                             <td className="px-3 py-2.5 text-right">{r.sets ? n(r.sets) : '—'}</td>
+                            <td className="px-3 py-2.5 text-right"><Cut pairs={r.cutPairs} lines={r.cutLines} /></td>
                             {data.divisions.map((d) => <td key={d || 'other'} className="hidden px-3 py-2.5 text-right text-muted-foreground sm:table-cell">{r.divisions[d] ? n(r.divisions[d]) : '—'}</td>)}
                           </tr>
                           {isOpen && (
                             <tr className="border-t border-border bg-muted/20">
-                              <td colSpan={4 + data.divisions.length} className="px-4 py-2"><PickerBills pickerId={r.pickerId} qs={shownQs} /></td>
+                              <td colSpan={5 + data.divisions.length} className="px-4 py-2"><PickerBills pickerId={r.pickerId} qs={shownQs} /></td>
                             </tr>
                           )}
                         </Fragment>
@@ -123,6 +128,7 @@ export function PickedPairs() {
                       <td className="px-3 py-2.5 text-right text-base">{n(data.totals.pairs)}</td>
                       <td className="px-3 py-2.5 text-right">{n(data.totals.bills)}</td>
                       <td className="px-3 py-2.5 text-right">{n(data.totals.sets)}</td>
+                      <td className="px-3 py-2.5 text-right"><Cut pairs={data.totals.cutPairs} lines={data.totals.cutLines} /></td>
                       {data.divisions.map((d) => <td key={d || 'other'} className="hidden px-3 py-2.5 text-right sm:table-cell">{n(data.rows.reduce((t, r) => t + (r.divisions[d] ?? 0), 0))}</td>)}
                     </tr>
                   </tbody>
@@ -130,11 +136,18 @@ export function PickedPairs() {
               </div>
             )}
           </section>
-          <p className="text-xs text-muted-foreground">Cancelled bills do not count; an edited bill counts its final pairs. Pay is in Reports → Pickers.</p>
+          <p className="text-xs text-muted-foreground">Cancelled bills do not count; an edited bill counts its final pairs. Pay is in Reports → Pickers.
+            Sets / cut size come from scanned boxes per article + colour (a set with a size swapped for a short size is still a set); boxes typed by hand are neither; on a shared bill they stay with the main picker.</p>
         </div>
       )}
     </div>
   )
+}
+
+/** Cut size as "pairs / lines" (— when none). */
+function Cut({ pairs, lines }: { pairs: number; lines: number }) {
+  if (!pairs) return <>—</>
+  return <span title={`${pairs} pairs in ${lines} article-colour ${lines === 1 ? 'line' : 'lines'}`}>{n(pairs)}<span className="text-xs text-muted-foreground"> / {n(lines)}</span></span>
 }
 
 function Stat({ label, value, sub }: { label: string; value: string; sub: string }) {
@@ -168,7 +181,8 @@ function PickerBills({ pickerId, qs }: { pickerId: string; qs: string }) {
           <th className="py-1 pr-3 font-semibold">Date</th><th className="py-1 pr-3 font-semibold">Bill</th>
           <th className="hidden py-1 pr-3 font-semibold sm:table-cell">Order</th>
           <th className="py-1 pr-3 font-semibold">Party</th><th className="py-1 pr-3 text-right font-semibold">Pairs</th>
-          <th className="py-1 text-right font-semibold">Sets</th>
+          <th className="py-1 pr-3 text-right font-semibold">Sets</th>
+          <th className="py-1 text-right font-semibold">Cut size</th>
         </tr></thead>
         <tbody>
           {bills.map((b) => (
@@ -178,7 +192,8 @@ function PickerBills({ pickerId, qs }: { pickerId: string; qs: string }) {
               <td className="hidden py-1 pr-3 text-muted-foreground sm:table-cell">{b.orderNumber}</td>
               <td className="py-1 pr-3">{b.party}{b.with?.length ? <span className="block text-xs text-sky-700 dark:text-sky-400">Shared with {b.with.join(', ')}</span> : null}</td>
               <td className="py-1 pr-3 text-right font-semibold">{n(b.pairs)}</td>
-              <td className="py-1 text-right">{b.sets ? n(b.sets) : '—'}</td>
+              <td className="py-1 pr-3 text-right">{b.sets ? n(b.sets) : '—'}</td>
+              <td className="py-1 text-right"><Cut pairs={b.cutPairs} lines={b.cutLines} /></td>
             </tr>
           ))}
         </tbody>
