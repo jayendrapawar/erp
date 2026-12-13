@@ -142,7 +142,7 @@ export function InventoryPage({ initialSummary, initialStock, staff, canAdjust, 
             {summary.waitingScans > 0 && (
               <p className="rounded-lg px-3 py-2 bg-amber-50 text-amber-800 dark:bg-amber-900/20 dark:text-amber-300">
                 {num.format(summary.waitingPairs)} scanned pairs ({summary.waitingScans} scans) are waiting for their article to be added — not counted above.{' '}
-                <a href="/master" className="underline">Master → Articles → Missing articles</a>
+                <a href="/master#articles" className="underline">Master → Articles → Missing articles</a>
               </p>
             )}
           </div>
