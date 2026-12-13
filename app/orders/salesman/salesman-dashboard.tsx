@@ -26,7 +26,7 @@ import { useListKeys } from '@/lib/shortcuts/list'
 import { useUrlScreen } from '@/lib/use-url-screen'
 import { openKeyboardHelp } from '@/components/keyboard-help'
 import type { OrderSet } from '@/app/actions/sets'
-import { Layers } from 'lucide-react'
+import { Eraser, Layers } from 'lucide-react'
 import { DialogKeys } from '@/components/dialog-keys'
 import { CreditNote, isCreditHold, useCreditStatus } from '@/components/payments/credit-note'
 import {
@@ -2613,8 +2613,18 @@ export function SalesmanDashboard({ orders: recentOrders, userName, userId, embe
                             <span className="text-sm font-semibold text-foreground truncate">{isMixColour(selectedColor.colorName) ? 'Mix: any colours' : `Color: ${selectedColor.colorName}`}</span>
                           </div>
 
-                          {/* Last Used button (the sets that fit are the buttons below) */}
+                          {/* Clear sizes + Last Used button (the sets that fit are the buttons below) */}
                           <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setCurrentQties({})}
+                              disabled={currentColorTotal === 0}
+                              title="Clear sizes"
+                              aria-label="Clear all sizes for this colour"
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            >
+                              <Eraser className="h-3.5 w-3.5" aria-hidden />
+                            </button>
                             <button
                               type="button"
                               onClick={() => lastUsedSet && handlePickSet({ ...lastUsedSet })}
