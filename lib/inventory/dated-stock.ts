@@ -76,3 +76,46 @@ export function madeRange(from: string | null | undefined, to: string | null | u
   if ((f && !MONTH.test(f)) || (t && !MONTH.test(t))) throw new Error('Pick a month (YYYY-MM).')
   return f && t && f > t ? { from: t, to: f } : { from: f, to: t }
 }
+
+/**
+ * CTEs ending in `mrp_stock("skuId", mrp numeric, n int)`: pairs in stock per SKU and the MRP printed
+ * on their box / carton label (owner, 15 Dec 2026: "old MRP" stock for the WhatsApp stock photos).
+ * Same lots and the same rule as DATED_STOCK: each lot capped by what is still in stock of its own
+ * kind, dropping the NEWEST first (lots without a made month count as oldest). Hand counts have no
+ * label, so no MRP. CTE names are prefixed so it can sit next to DATED_STOCK.
+ */
+export const MRP_STOCK = sql`
+  mrp_billed AS (
+    SELECT b."dedupeKey" FROM bill_scans b
+    WHERE EXISTS (SELECT 1 FROM stock_movements m WHERE m."sourceType" = 'bill_scan' AND m."sourceId" = b.id::text AND m."movementType" = 'dispatch'
+                    AND NOT EXISTS (SELECT 1 FROM stock_movements r WHERE r."reversalOfId" = m.id))
+  ),
+  mrp_lots AS (
+    SELECT e."skuId", 'scanned'::text AS prov,
+           coalesce(CASE WHEN e."mfgYear" IS NOT NULL AND e."mfgMonth" BETWEEN 1 AND 12 THEN make_date(e."mfgYear", e."mfgMonth", 1) END, DATE '1900-01-01') AS mfg,
+           e.mrp, count(*)::int AS n
+    FROM scan_events e
+    WHERE e.status = 'active' AND e.resolution = 'resolved' AND e."skuId" IS NOT NULL AND e.mrp > 0
+      AND NOT EXISTS (SELECT 1 FROM mrp_billed WHERE mrp_billed."dedupeKey" = e."dedupeKey")
+    GROUP BY 1, 3, 4
+    UNION ALL
+    SELECT m."skuId", 'carton'::text, coalesce(cl.mfg, DATE '1900-01-01'), cr.mrp, sum(m.quantity)::int
+    FROM carton_receipts cr
+    CROSS JOIN LATERAL (SELECT ${LABEL_MONTH(sql`cr."rawInput"`)} AS mfg) cl
+    JOIN stock_movements m ON m."sourceType" = 'carton_receipt' AND m."sourceId" = cr.id::text AND m."movementType" IN ('receipt', 'stocktake_carton')
+    WHERE cr.status = 'active' AND cr.mrp > 0
+    GROUP BY 1, 3, 4
+  ),
+  mrp_bal AS (SELECT "skuId", provenance, greatest(sum(quantity), 0)::int AS q FROM stock_balances GROUP BY 1, 2),
+  mrp_ranked AS (
+    SELECT l."skuId", l.mrp, l.n,
+           greatest(0, sum(l.n) OVER (PARTITION BY l."skuId", l.prov) - coalesce(pb.q, 0)) AS excess,
+           coalesce(sum(l.n) OVER (PARTITION BY l."skuId", l.prov ORDER BY l.mfg DESC, l.mrp DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS newer
+    FROM mrp_lots l LEFT JOIN mrp_bal pb ON pb."skuId" = l."skuId" AND pb.provenance = l.prov
+    WHERE l.n > 0
+  ),
+  mrp_stock AS (
+    SELECT "skuId", mrp, sum(n - least(n, greatest(0, excess - newer)))::int AS n
+    FROM mrp_ranked GROUP BY 1, 2
+    HAVING sum(n - least(n, greatest(0, excess - newer))) > 0
+  )`

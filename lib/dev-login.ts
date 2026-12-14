@@ -7,7 +7,9 @@
 //   - DATABASE_URL is not the production database
 // Sign-up stays disabled: only the test accounts made by scripts/dev/seed-test-users.ts exist.
 
-export const PRODUCTION_DB_ENDPOINT = 'ep-royal-tooth-b3ub6jie'
+// The LIVE database (Neon project green-brook-45938907) since 14 Dec 2026. The old production database
+// ep-royal-tooth-b3ub6jie is the TEST database now (.env.local), so test sign-in works there.
+export const PRODUCTION_DB_ENDPOINT = 'ep-fancy-feather-biuadaj5'
 
 type Env = Record<string, string | undefined>
 

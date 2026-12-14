@@ -80,7 +80,7 @@ describe('stock photos (integration)', { skip: !harnessEnabled() && 'set TEST_DB
   })
 
   test('office PC: first full list, then only new arrivals / back in stock', async () => {
-    await h.db.execute(sql`INSERT INTO app_settings (key, value) VALUES (${SETTING_PHOTOS}, ${JSON.stringify({ groups: [{ id: '120363042@g.us', name: 'Retailers' }], auto: true, everyDays: 3, autoPicks: { all: true }, newArrivals: true, perDay: 800 })}::jsonb)`)
+    await h.db.execute(sql`INSERT INTO app_settings (key, value) VALUES (${SETTING_PHOTOS}, ${JSON.stringify({ groups: [{ id: '120363042@g.us', name: 'Retailers' }], auto: true, everyDays: 3, autoPicks: { show: 'all' }, newArrivals: true, perDay: 800 })}::jsonb)`)
     const full = await photoRun(h.db, 'full:first')
     assert.equal(full?.kind, 'full')
     assert.equal(full?.items.length, 3)
@@ -99,5 +99,26 @@ describe('stock photos (integration)', { skip: !harnessEnabled() && 'set TEST_DB
     const fresh = await photoRun(h.db, `new:${earlier}`)
     assert.deepEqual(fresh?.items.map((i) => i.key).sort(), ['SS-101|black', 'SS-404|grey'])
     assert.ok(fresh!.items.every((i) => i.layout.width === 1080 && i.layout.texts.length >= 3))
+  })
+
+  test('old MRP: stock whose box label shows a lower MRP than the latest one', async () => {
+    await article('old', 'SS-505', 'SS0505G', 'Black', 'BKBK', ['6', '7', '8'], true)
+    await bill('B5', 'SS0505G', 'BKBK', '6', '8', 499, 'received') // latest MRP 499
+    const box = async (size: string, mrp: number, y: number, m: number) => {
+      mv++
+      const e = await h.db.execute<{ id: number }>(sql`INSERT INTO scan_events ("clientEventId","entryType","rawInput",resolution,"articleId","skuId","locationId",mrp,"mfgYear","mfgMonth","dedupeKey")
+        VALUES (gen_random_uuid(),'scan',${`box-${mv}`},'resolved',${ids.old},${sku[`old:${size}`]},${loc},${mrp},${y},${m},${`box-${mv}`}) RETURNING id`)
+      await h.db.execute(sql`INSERT INTO stock_movements ("skuId","locationId",provenance,quantity,"movementType","sourceType","sourceId","idempotencyKey")
+        VALUES (${sku[`old:${size}`]},${loc},'scanned',1,'stocktake_scan','scan_event',${String(e.rows[0].id)},${`sp-box-${mv}`})`)
+    }
+    await box('6', 449, 2026, 5); await box('6', 449, 2026, 5); await box('6', 499, 2026, 11)
+    await box('7', 429, 2026, 3)
+    await box('8', 499, 2026, 11)
+    // One pair of size 6 and the only size 7 sold (stock reduced): the newest box goes first, so
+    // size 6 keeps its two old-MRP pairs; size 7 has none left.
+    await stock('old', '6', -1); await stock('old', '7', -1)
+    const it = (await buildStockPhotoList(h.db)).find((i) => i.name === 'SS-505')!
+    assert.deepEqual(it.ranges[0].inStock, ['6', '8'])
+    assert.deepEqual(it.ranges[0].oldMrp, [{ mrp: 449, sizes: ['6'] }])
   })
 })

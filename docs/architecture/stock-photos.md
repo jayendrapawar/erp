@@ -15,12 +15,16 @@ them, and sends them: either from a phone in a few taps, or from the office PC b
   - the sizes still to come on an open bill (**Arriving: …**).
 - **Badges:** a photo with nothing in stock, only pairs on order, gets **ARRIVING SOON**. An extra
   discount (Master → Shop) gets **EXTRA n% OFF**.
-- **Tick menu:**
-  - Everything;
-  - by division;
-  - Gents / Ladies (Kids, Baby) × shop type (Shoes, Sandal, Sneaker, Slipper …);
-  - discounted articles.
-  A photo is sent once even when several ticks match it.
+- **Choosing what to send** (redone 15 Dec 2026; the owner asked for whatever is most convenient
+  rather than a tick menu):
+  - one quick choice: **Everything · Discounted · Old MRP · Arriving soon**;
+  - optional narrowing chips: Division, For (Gents / Ladies / Kids), Type (Shoes, Sandal …). Segment
+    and type must hold on the same size range, so Gents + Shoes = men's shoes;
+  - tap a photo in the preview to leave it out (and tap again to put it back);
+  - live counts on every choice and chip.
+- **Old MRP** (owner, 15 Dec 2026): stock whose box or carton label shows an MRP below the latest
+  one. The strip adds a green line, "Old MRP ₹1,849: 11 12".
+- **One photo per article colour:** its main photo only. Extra photos are not sent.
 - **Same photos for both groups.**
 - **Photos, not a PDF.**
 - **Both ways:**
@@ -33,7 +37,8 @@ them, and sends them: either from a phone in a few taps, or from the office PC b
 | Piece | What it does |
 |---|---|
 | `lib/stock-photos/model.ts` | Pure logic: ticks, menu counts, "new or back in stock", the photo layout (`cardLayout`), order. |
-| `lib/stock-photos/list.ts` | Builds the list (2 queries in parallel): article rows with a photo and stock or open bill lines, grouped by article name + colour like the shop. |
+| `lib/stock-photos/list.ts` | Builds the list (2 queries in parallel): article rows with a photo and stock or open bill lines, grouped by article name + colour like the shop, with each size's label MRPs. |
+| `lib/inventory/dated-stock.ts` `MRP_STOCK` | Pairs in stock per size and label MRP: the same lots and the same rule as stock by made month (each lot capped by what is in stock; the newest pairs count as sold first). Hand counts have no label MRP. |
 | `lib/shop/latest-mrp.ts` | The latest-MRP rule, shared with the shop catalogue. |
 | `lib/stock-photos/settings.ts` | Office-PC settings in `app_settings`, what is due (`photoDues`), the run for the PC, finishing a run. |
 | `app/inventory/photos` + `components/stock-photos/*` | The screen (Inventory → Stock photos). Photos are drawn on a canvas in the browser and shared with `navigator.share`. |
@@ -99,7 +104,9 @@ are dropped from the snapshot, so they count as new when they come back. The fir
 with no snapshot sends nothing and only records what is there, so the groups are not flooded.
 
 **Group ids** come from the PC (`groupFetchAllParticipating`) and are kept in `whatsapp.status.groups`.
-The PC sends them only while connected, and again when it is added to or removed from a group.
+The PC sends them only while connected. It reads the list again when it is added to a group, at most
+every 15 minutes: WhatsApp answered "rate-overlimit" when it was read on every group event. The screen
+shows the chosen groups as chips and finds others by name, because the number is in many groups.
 
 ## Cost per action
 
@@ -116,11 +123,11 @@ Nothing is cached: stock changes all day.
 
 ## Needs before it is useful
 
-- **Photos:** only article colours with a photo appear. On 15 Dec 2026 the test database (the old live
-  data) had photos for 1 article. The Flite and Sparx catalogue photos
-  (`docs/catalog/catalogue-photos-*.json`, the files already in Blob) were linked only on the old
-  development database, which has expired. They still need linking on the live database with
-  `scripts/catalog/catalogue-photos.ts link`; that needs the owner's go-ahead.
+- **Photos:** only article colours with a photo appear. The Flite and Sparx catalogue photos were
+  linked on 15 Dec 2026, on the live database (owner's go-ahead; backup 2026-12-14T19-22-40-457Z
+  first) and on the test database: 1,561 article colours. 53 plan rows were not linked because their
+  colour has no exact match in the master (never guessed). On live, 159 of the 333 article colours in
+  stock had a photo.
 - **Shop types** (Shoes, Sandal, Sneaker, Slipper) come from Master → Shop → Types. Without them,
   the Gents / Ladies ticks are empty. Everything, Division and Discounted still work.
 - **Office PC:**

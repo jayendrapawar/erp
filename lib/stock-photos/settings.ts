@@ -16,7 +16,7 @@ import { SETTING_WA_STATUS } from '@/lib/settings/messages'
 import { buildStockPhotoList } from './list'
 export type { WaGroup } from './model'
 import {
-  NO_PICKS, cardLayout, cleanGroups, cleanPicks, hasPicks, isNewOrChanged, matchesPicks, sigOf,
+  ALL_PICKS, cardLayout, cleanGroups, cleanPicks, hasPicks, isNewOrChanged, matchesPicks, sigOf,
   type CardLayout, type PhotoPicks, type SentSig, type StockPhotoItem, type WaGroup,
 } from './model'
 
@@ -43,7 +43,7 @@ export interface PhotoSettings {
 }
 
 export function defaultPhotoSettings(): PhotoSettings {
-  return { groups: [], auto: false, everyDays: 3, autoPicks: { ...NO_PICKS, all: true }, newArrivals: false, perDay: 800 }
+  return { groups: [], auto: false, everyDays: 3, autoPicks: ALL_PICKS, newArrivals: false, perDay: 800 }
 }
 
 export function normalizePhotoSettings(v: unknown): PhotoSettings {
@@ -223,7 +223,7 @@ export async function photoRun(db: DbOrTx, askedId: string): Promise<PhotoRun | 
   else if (due.kind === 'full') chosen = items.filter((i) => matchesPicks(i, all.settings.autoPicks))
   else if (!all.snapshot) chosen = []
   else {
-    const scope = all.settings.auto ? all.settings.autoPicks : { ...NO_PICKS, all: true }
+    const scope = all.settings.auto ? all.settings.autoPicks : ALL_PICKS
     chosen = items.filter((i) => matchesPicks(i, scope) && isNewOrChanged(i, all.snapshot![i.key]))
   }
   return {
