@@ -17,6 +17,7 @@ import { assertPickerChoice } from '@/lib/orders/pickers'
 import { cleanArticleNotes } from '@/lib/orders/article-notes'
 import { cleanBillAs, isBillAs, type BillAs } from '@/lib/orders/bill-as'
 import { orderLinesWithColour } from '@/lib/billing/order-lines'
+import { HSN_GUESS_CTE, lineHsnSql } from '@/lib/billing/hsn-guess'
 import { assertSavedBy, sendFailure, type SendResult } from '@/lib/outbox-server'
 import { retailerIdFor, saveNewOrder, type CreateOrderInput, type OrderItemInput } from '@/lib/orders/new-order'
 
@@ -309,10 +310,11 @@ export async function getBillsForPrint(orderIds: number[], opts: { cancelled?: b
 /** Fetch persisted MRP lines for a billed order. */
 export async function getBillLines(orderId: number) {
   await requireRole('biller', 'admin', 'accountant')
-  // HSN: stored on the line when billed (migration 0016); older bills look it up from the article.
+  // HSN: stored on the line when billed (migration 0016); else the article's, else the most common of
+  // its group (lib/billing/hsn-guess.ts).
   const rows = (await db.execute<{ artNumber: string; mrp: string; qty: number; lineDiscPct: string; hsn: string }>(sql`
-    SELECT b."artNumber", b.mrp, b.qty, b."lineDiscPct",
-           coalesce(b.hsn, (SELECT a.hsn FROM articles a WHERE a.hsn <> '' AND upper(btrim(a."artCode")) = upper(btrim(b."artNumber")) LIMIT 1), '') AS hsn
+    WITH ${HSN_GUESS_CTE}
+    SELECT b."artNumber", b.mrp, b.qty, b."lineDiscPct", ${lineHsnSql(sql`b.hsn`, sql`b."artNumber"`)} AS hsn
     FROM bill_lines b WHERE b."orderId" = ${orderId} ORDER BY b.id`)).rows
   return rows.map(r => ({
     artNumber:   r.artNumber,

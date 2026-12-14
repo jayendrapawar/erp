@@ -1,6 +1,7 @@
 // Lines and saved amounts of bills, for printing / preview and the Orders detail panel. Server only.
 
 import { sql } from 'drizzle-orm'
+import { HSN_GUESS_CTE, lineHsnSql } from '@/lib/billing/hsn-guess'
 import type { DbOrTx } from '@/lib/db/types'
 import { SALE_BILL_AMOUNT_COLUMNS, amountsFromRow, type BillAmounts, type SaleBillAmountRow } from '@/lib/billing/bill-amounts'
 
@@ -36,11 +37,12 @@ export async function loadBillsForPrint(db: DbOrTx, orderIds: number[], opts: { 
     ? sql`(sb.status = 'active' OR o.status = 'cancelled') ORDER BY (sb.status = 'active') DESC, sb.id DESC`
     : sql`sb.status = 'active'`
   const rows = (await db.execute<{ id: number; lines: Array<{ artNumber: string; mrp: string; qty: number; disc: string; hsn: string | null }>; amounts: SaleBillAmountRow | null; unpaid: string | null; billDisc: string | null; bundles: number | null; cartons: number | null; partyGstin: string | null }>(sql`
+    WITH ${HSN_GUESS_CTE}
     SELECT o.id, o."totalBundles" AS bundles, o."totalCartons" AS cartons,
       (SELECT r.gst FROM retailers r WHERE r.id = o."retailerId") AS "partyGstin",
       (SELECT sb."lineDiscPct" FROM sale_bills sb WHERE sb."orderId" = o.id AND ${pick} LIMIT 1) AS "billDisc",
       coalesce((SELECT json_agg(json_build_object('artNumber', b."artNumber", 'mrp', b.mrp, 'qty', b.qty, 'disc', b."lineDiscPct",
-          'hsn', coalesce(b.hsn, (SELECT a.hsn FROM articles a WHERE a.hsn <> '' AND upper(btrim(a."artCode")) = upper(btrim(b."artNumber")) LIMIT 1))) ORDER BY b.id)
+          'hsn', ${lineHsnSql(sql`b.hsn`, sql`b."artNumber"`)}) ORDER BY b.id)
         FROM bill_lines b WHERE b."orderId" = o.id), '[]') AS lines,
       (SELECT row_to_json(x) FROM (SELECT ${sql.raw(SALE_BILL_AMOUNT_COLUMNS)} FROM sale_bills sb WHERE sb."orderId" = o.id AND ${pick} LIMIT 1) x) AS amounts,
       (SELECT CASE WHEN sb."retailerId" IS NULL THEN 0 ELSE e."amountPaise" - coalesce((SELECT sum(a."amountPaise") FROM party_allocations a WHERE a."debitEntryId" = e.id), 0) END

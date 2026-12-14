@@ -79,11 +79,38 @@ export async function queueWhatsApp(tx: Tx, paymentId: number, kind: 'receipt' |
   return row ? { messageId: Number(row.id), status, toAddress: to, testInbox: test } : null
 }
 
+/**
+ * Queue bills for the office PC (migration 0041): one message per bill, its PDF sent with `text`.
+ * A bill already waiting is not queued again. Test mode = the shop's own chat. 1 statement; none when off.
+ */
+export async function queueBillWhatsApp(db: DbOrTx, bills: Array<{ orderId: number; mobile: string; text: string }>, toParties: boolean):
+  Promise<{ queued: number[]; waiting: number[] }> {
+  if (!whatsappEnabled() || bills.length === 0) return { queued: [], waiting: [] }
+  const rows = bills.map((b) => ({ orderId: b.orderId, to: b.mobile, body: b.text }))
+  const r = await db.execute<{ orderId: number }>(sql`
+    INSERT INTO receipt_messages ("orderId", kind, channel, "toAddress", "testInbox", body, status)
+    SELECT x."orderId", 'bill', 'whatsapp', x."to", ${!toParties}, x.body, 'queued'
+    FROM json_to_recordset(${JSON.stringify(rows)}::json) AS x("orderId" int, "to" text, body text)
+    ON CONFLICT ("orderId") WHERE kind = 'bill' AND status = 'queued' DO NOTHING
+    RETURNING "orderId"`)
+  const queued = r.rows.map((x) => Number(x.orderId))
+  return { queued, waiting: bills.map((b) => b.orderId).filter((id) => !queued.includes(id)) }
+}
+
+/** The bill a queued bill message is for (the office PC fetches its PDF). 1 query. */
+export async function billMessageOrder(db: DbOrTx, messageId: number): Promise<number | null> {
+  const r = (await db.execute<{ orderId: number | null }>(sql`
+    SELECT "orderId" FROM receipt_messages WHERE id = ${messageId} AND kind = 'bill' AND channel = 'whatsapp' AND status = 'queued'`)).rows[0]
+  return r?.orderId != null ? Number(r.orderId) : null
+}
+
 export interface OutboxMessage {
   id: number
   /** 10-digit Indian mobile, or 'self' = the shop's own chat (test). */
   to: string
   text: string
+  /** A bill (migration 0041): send its PDF from GET /api/whatsapp/bill?id=<id>, with text as the caption. */
+  bill?: true
 }
 
 /** What the PC needs besides the messages; it changes when an admin saves Master → Settings. */
@@ -99,9 +126,9 @@ export interface SenderConfig {
 
 /** What the PC program sends next, oldest first, with its settings. 1 query (receipt_messages_unsent_idx). */
 export async function whatsappOutbox(db: DbOrTx, limit = 20): Promise<{ messages: OutboxMessage[]; config: SenderConfig }> {
-  const r = (await db.execute<{ messages: Array<{ id: string; toAddress: string; testInbox: boolean; body: string }> | null; settings: unknown; link: unknown; gmailAt: string | null }>(sql`
+  const r = (await db.execute<{ messages: Array<{ id: string; kind: string; toAddress: string; testInbox: boolean; body: string }> | null; settings: unknown; link: unknown; gmailAt: string | null }>(sql`
     SELECT (SELECT json_agg(m ORDER BY m.id) FROM (
-              SELECT id, "toAddress", "testInbox", body FROM receipt_messages
+              SELECT id, kind, "toAddress", "testInbox", body FROM receipt_messages
               WHERE channel = 'whatsapp' AND status = 'queued' AND "createdAt" > now() - make_interval(days => ${MAX_AGE_DAYS})
               ORDER BY id LIMIT ${Math.min(Math.max(1, limit), 50)}) m) AS messages,
            (SELECT value FROM app_settings WHERE key = ${SETTING_MESSAGES}) AS settings,
@@ -109,9 +136,11 @@ export async function whatsappOutbox(db: DbOrTx, limit = 20): Promise<{ messages
            (SELECT "updatedAt" FROM app_settings WHERE key = ${SETTING_BILL_EMAIL_SENDER}) AS "gmailAt"`)).rows[0]
   const s = normalizeMessageSettings(r.settings)
   return {
-    messages: (r.messages ?? []).map((m) => m.testInbox
-      ? { id: Number(m.id), to: 'self', text: `${testHeader(m.toAddress)}\n\n${m.body}` }
-      : { id: Number(m.id), to: m.toAddress, text: m.body }),
+    messages: (r.messages ?? []).map((m) => ({
+      id: Number(m.id),
+      ...(m.testInbox ? { to: 'self', text: `${testHeader(m.toAddress)}\n\n${m.body}` } : { to: m.toAddress, text: m.body }),
+      ...(m.kind === 'bill' ? { bill: true as const } : {}),
+    })),
     config: {
       sendFrom: s.sendFrom, sendTo: s.sendTo, dailyLimit: s.dailyLimit,
       linkRequestedAt: String((r.link as { requestedAt?: string } | null)?.requestedAt ?? ''),

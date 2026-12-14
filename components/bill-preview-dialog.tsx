@@ -5,12 +5,13 @@
 // blockers cannot stop it. Loads the bill's saved lines and discount: 1 query.
 
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Ban, Pencil, Printer, X } from 'lucide-react'
+import { Ban, Download, MessageCircle, Pencil, Printer, X } from 'lucide-react'
 import { getBillsForPrint } from '@/app/actions/orders'
 import type { BillAmounts } from '@/lib/billing/bill-amounts'
 import { buildInvoiceHtml, transliterateToHindi, type MrpLine, type PageSize } from '@/lib/bill-html'
 import type { BillTemplate } from '@/lib/bill-template'
 import { DialogKeys } from '@/components/dialog-keys'
+import { BillWhatsAppDialog, downloadBillPdf } from '@/components/bill-whatsapp-dialog'
 
 export interface PreviewBill {
   id: number
@@ -45,6 +46,9 @@ export function BillPreviewDialog({ bill, template, defaultPageSize, fallbackLin
   const [pageSize, setPageSize] = useState<PageSize>(defaultPageSize)
   const [hindi, setHindi] = useState<string | null>(null)
   const frame = useRef<HTMLIFrameElement>(null)
+  // WhatsApp / PDF of this bill (owner, 14 Dec 2026)
+  const [whatsApp, setWhatsApp] = useState(false)
+  const [pdfBusy, setPdfBusy] = useState(false)
   // Read once per bill (a new array from the parent on each render must not reload the bill).
   const fallbackRef = useRef(fallbackLines)
 
@@ -85,6 +89,14 @@ export function BillPreviewDialog({ bill, template, defaultPageSize, fallbackLin
     lines, lineDiscPct: discPct, pageSize, template, amounts,
   }) : ''), [lines, discPct, pageSize, template, hindi, bill, amounts, bundles, cartons, partyGstin])
 
+  async function pdf() {
+    if (pdfBusy) return
+    setPdfBusy(true)
+    const err = await downloadBillPdf([bill.id])
+    setPdfBusy(false)
+    if (err) window.alert(err)
+  }
+
   function print() {
     const w = frame.current?.contentWindow
     if (!w) return
@@ -120,6 +132,14 @@ export function BillPreviewDialog({ bill, template, defaultPageSize, fallbackLin
             <Ban className="h-4 w-4" aria-hidden /><span className="hidden sm:inline">Cancel bill</span>
           </button>
         )}
+        <button type="button" onClick={() => setWhatsApp(true)} disabled={!html} aria-label="Send this bill on WhatsApp" title="WhatsApp"
+          className="flex h-10 items-center gap-2 rounded-lg border border-emerald-600/40 px-3.5 text-sm font-semibold text-emerald-700 hover:bg-emerald-500/10 disabled:opacity-50 dark:text-emerald-300">
+          <MessageCircle className="h-4 w-4" aria-hidden /><span className="hidden sm:inline">WhatsApp</span>
+        </button>
+        <button type="button" onClick={pdf} disabled={!html || pdfBusy} aria-label="Download this bill as PDF" title="Download PDF"
+          className="flex h-10 items-center gap-2 rounded-lg border border-border px-3.5 text-sm font-semibold text-foreground hover:bg-muted disabled:opacity-50">
+          <Download className={`h-4 w-4 ${pdfBusy ? 'animate-pulse' : ''}`} aria-hidden /><span className="hidden sm:inline">PDF</span>
+        </button>
         <button type="button" onClick={print} disabled={!html} aria-label="Print this bill" title="Print"
           className="flex h-10 items-center gap-2 rounded-lg bg-primary px-3.5 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-50">
           <Printer className="h-4 w-4" aria-hidden /><span className="hidden sm:inline">Print</span>
@@ -135,6 +155,7 @@ export function BillPreviewDialog({ bill, template, defaultPageSize, fallbackLin
         {!error && lines !== null && lines.length === 0 && <p className="p-6 text-center text-sm text-muted-foreground">This bill has no lines saved.</p>}
         {html && <iframe ref={frame} title={`Bill ${bill.orderNumber}`} srcDoc={html} className="h-full w-full border-0" />}
       </div>
+      {whatsApp && <BillWhatsAppDialog orderIds={[bill.id]} onClose={() => setWhatsApp(false)} />}
     </div>
   )
 }

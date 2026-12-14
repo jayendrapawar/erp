@@ -16,6 +16,8 @@ import { billsTitle, printInvoices, type MrpLine, type PageSize, type PrintConfi
 import { openPrintPreview } from '@/lib/print-preview'
 import { BillPreviewDialog } from '@/components/bill-preview-dialog'
 import { BillMailDialog } from '@/components/bill-mail-dialog'
+import { BillWhatsAppDialog, downloadBillPdf } from '@/components/bill-whatsapp-dialog'
+import { Download, MessageCircle } from 'lucide-react'
 import { getBillTemplate } from '@/app/actions/bill-template'
 import type { BillTemplate } from '@/lib/bill-template'
 import { BillingScannerPage, type BillingVendor } from '@/components/billing-scanner-page'
@@ -135,6 +137,9 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
   const [previewOrder, setPreviewOrder] = useState<BillerOrder | null>(null)
   // Receipts → Mail: the bills being emailed (PDF from the shop's Gmail)
   const [mailOrderIds, setMailOrderIds] = useState<number[] | null>(null)
+  // Receipts → WhatsApp / PDF (owner, 14 Dec 2026)
+  const [waOrderIds, setWaOrderIds] = useState<number[] | null>(null)
+  const [pdfBusy, setPdfBusy] = useState(false)
   // Receipts search (owner, 2 Dec 2026): party, bill no, order no or phone. Filters the loaded list — no query.
   const [receiptSearch, setReceiptSearch] = useState('')
   useEffect(() => { getBillTemplate().then((t) => { setBillTemplate(t); setPrintConfig(c => ({ ...c, pageSize: t.defaultPageSize })) }).catch(() => {}) }, [])
@@ -1051,6 +1056,15 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     if (selectedOrders.length) setMailOrderIds(selectedOrders.map(o => o.id))
   }
 
+  // ── WhatsApp / PDF of the selected bills (owner, 14 Dec 2026): one PDF for all of them, 1 server call ──
+  async function handlePdfBills(selectedOrders: BillerOrder[]) {
+    if (!selectedOrders.length || pdfBusy) return
+    setPdfBusy(true)
+    const err = await downloadBillPdf(selectedOrders.map(o => o.id))
+    setPdfBusy(false)
+    if (err) showMsg('err', err)
+  }
+
   // Cancel bill (bills are never deleted, owner 23 Nov 2026): asks why, then 1 server call.
   // Returns false when the biller backs out, so the caller keeps its panel open.
   function confirmCancelBill(order: BillerOrder): boolean {
@@ -1894,6 +1908,9 @@ Why is it cancelled?`)
                 setOrders(prev => prev.some(o => o.id === id) ? prev.map(o => o.id === id ? { ...o, ...billed } : o) : [{ ...directOrder, ...billed }, ...prev])
                 setDirectOrder(null)
                 showMsg('ok', `${res.orderNumber} billed · bill ${res.billNo}`)
+                // Ticked in Receipts like a new Direct bill, so Print / WhatsApp / PDF are one tap away.
+                setPrintItemsMap(prev => ({ ...prev, [id]: prev[id] ?? [] }))
+                setPrintSelectedIds(prev => new Set([...prev, id]))
                 setActiveTab('generated')
               }}
             />
@@ -2584,7 +2601,7 @@ Why is it cancelled?`)
         </div>
       )}
 
-      {/* ── Sticky bottom bar — Print / Mail / Unselect the ticked bills (on phones above the bottom menu bar) ── */}
+      {/* ── Sticky bottom bar — Print / Mail / WhatsApp / PDF / Unselect the ticked bills (on phones above the bottom menu bar) ── */}
       {activeTab === 'generated' && printSelectedIds.size > 0 && (() => {
         const selectedOrders = billedOrders.filter(o => printSelectedIds.has(o.id))
         const allLoaded = selectedOrders.every(o => !!printItemsMap[o.id])
@@ -2643,14 +2660,46 @@ Why is it cancelled?`)
                 type="button"
                 disabled={noneSelected}
                 onClick={() => handleMailBills(selectedOrders)}
-                className={`flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-semibold text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
+                aria-label="Email the ticked bills"
+                title="Mail"
+                className={`flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card px-3 sm:px-4 py-2.5 text-sm font-semibold text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
                   noneSelected ? 'hidden' : ''
                 }`}
               >
                 <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
                 </svg>
-                Mail
+                <span className="hidden sm:inline">Mail</span>
+              </button>
+
+              {/* WhatsApp button — share the PDF / send from the office WhatsApp */}
+              <button
+                type="button"
+                disabled={noneSelected}
+                onClick={() => setWaOrderIds(selectedOrders.map(o => o.id))}
+                aria-label="Send the ticked bills on WhatsApp"
+                title="WhatsApp"
+                className={`flex items-center justify-center gap-1.5 rounded-xl border border-emerald-600/40 bg-card px-3 sm:px-4 py-2.5 text-sm font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
+                  noneSelected ? 'hidden' : ''
+                }`}
+              >
+                <MessageCircle className="w-4 h-4" aria-hidden />
+                <span className="hidden sm:inline">WhatsApp</span>
+              </button>
+
+              {/* PDF button — the ticked bills as one PDF file */}
+              <button
+                type="button"
+                disabled={noneSelected || pdfBusy}
+                onClick={() => handlePdfBills(selectedOrders)}
+                aria-label="Download the ticked bills as PDF"
+                title="Download PDF"
+                className={`flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card px-3 sm:px-4 py-2.5 text-sm font-semibold text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
+                  noneSelected ? 'hidden' : ''
+                }`}
+              >
+                <Download className={`w-4 h-4 ${pdfBusy ? 'animate-pulse' : ''}`} aria-hidden />
+                <span className="hidden sm:inline">{pdfBusy ? 'PDF…' : 'PDF'}</span>
               </button>
 
             </div>
@@ -2659,6 +2708,7 @@ Why is it cancelled?`)
       })()}
 
       {mailOrderIds && <BillMailDialog orderIds={mailOrderIds} onClose={() => setMailOrderIds(null)} />}
+      {waOrderIds && <BillWhatsAppDialog orderIds={waOrderIds} onClose={() => setWaOrderIds(null)} />}
 
       {previewOrder && (
         <BillPreviewDialog

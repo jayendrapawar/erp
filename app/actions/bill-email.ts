@@ -10,14 +10,12 @@ import { AuthError, requireAnyRole, requirePermission, type SessionUser } from '
 import { audit } from '@/lib/audit'
 import { BillEmailError, SETTING_BILL_EMAIL_SENDER, getSenderInfo, saveSender, sendMail, senderFromSetting, type SenderInfo } from '@/lib/bill-email'
 import { SETTING_BILL_TEMPLATE, normalizeBillTemplate, type BillTemplate } from '@/lib/bill-template'
-import { buildBillPdf } from '@/lib/bill-pdf'
-import type { MrpLine } from '@/lib/bill-html'
-import { SALE_BILL_AMOUNT_COLUMNS, amountsFromLines, amountsFromRow, rupees, type SaleBillAmountRow } from '@/lib/billing/bill-amounts'
+import { rupees } from '@/lib/billing/bill-amounts'
+import { BillFileError, billDate, billPdfs, cleanBillIds, inr, loadBillsForFile } from '@/lib/billing/bill-files'
 import { parseEmailList } from '@/lib/email-address'
 import { wakeWhatsAppSender } from '@/lib/payments/whatsapp'
 
 const MAX_BILLS = 20
-const BILLED = ['billed', 'dispatched', 'delivered']
 
 /**
  * Production builds hide the text of any error a server action throws (the screen only shows
@@ -27,7 +25,7 @@ export type BillEmailResult<T> = ({ ok: true } & T) | { ok: false; error: string
 
 function failure(error: unknown, fallback: string): { ok: false; error: string } {
   if (error instanceof AuthError) throw error
-  if (error instanceof BillEmailError) return { ok: false, error: error.message }
+  if (error instanceof BillEmailError || error instanceof BillFileError) return { ok: false, error: error.message }
   console.error(fallback, error)
   return { ok: false, error: fallback }
 }
@@ -91,7 +89,7 @@ export interface MailDefaults { suggestedTo: string; retailers: Array<{ name: st
 /** Mail dialog: the retailers' saved emails and whether sending is set up. 2 queries in parallel. */
 export async function getBillMailDefaults(orderIds: number[]): Promise<MailDefaults> {
   await requireAnyRole('biller', 'admin', 'accountant')
-  const ids = cleanIds(orderIds)
+  const ids = cleanBillIds(orderIds)
   const [rows, info] = await Promise.all([
     db.execute<{ name: string; email: string }>(sql`
       SELECT DISTINCT coalesce(r."partyName", o."shopkeeperName") AS name, coalesce(r.email, '') AS email
@@ -124,7 +122,7 @@ export async function mailBills(input: { orderIds: number[]; to: string; remembe
 }
 
 async function sendBills(u: SessionUser, input: { orderIds: number[]; to: string; remember: boolean }): Promise<{ ok: true; sentTo: string[]; bills: number }> {
-  const ids = cleanIds(input.orderIds)
+  const ids = cleanBillIds(input.orderIds)
   if (ids.length === 0) throw new BillEmailError('Select the bills to send.')
   if (ids.length > MAX_BILLS) throw new BillEmailError(`Send at most ${MAX_BILLS} bills in one email.`)
   const { ok: to, bad } = parseEmailList(input.to)
@@ -132,48 +130,16 @@ async function sendBills(u: SessionUser, input: { orderIds: number[]; to: string
   if (to.length === 0) throw new BillEmailError('Enter the receiver\'s email address.')
   if (to.length > 5) throw new BillEmailError('Send to at most 5 addresses at once.')
 
-  const [{ template, sender, senderError }, billRows] = await Promise.all([
-    loadSettings(),
-    db.execute<{ id: number; orderNumber: string; billNo: string | null; shopkeeperName: string; shopkeeperPhone: string | null; shopkeeperAddress: string | null; billedAt: string | null; status: string; retailerId: string | null; partyGstin: string | null; amounts: SaleBillAmountRow | null; billDisc: string | null; lines: Array<{ artNumber: string; mrp: string; qty: number; disc: string; hsn: string | null }> }>(sql`
-      SELECT o.id, o."orderNumber", o."billNo", o."shopkeeperName", o."shopkeeperPhone", o."shopkeeperAddress", o."billedAt", o.status, o."retailerId",
-             (SELECT r.gst FROM retailers r WHERE r.id = o."retailerId") AS "partyGstin",
-             (SELECT row_to_json(x) FROM (SELECT ${sql.raw(SALE_BILL_AMOUNT_COLUMNS)} FROM sale_bills sb WHERE sb."orderId" = o.id AND sb.status = 'active' LIMIT 1) x) AS amounts,
-             (SELECT sb."lineDiscPct" FROM sale_bills sb WHERE sb."orderId" = o.id AND sb.status = 'active' LIMIT 1) AS "billDisc",
-             coalesce(json_agg(json_build_object('artNumber', b."artNumber", 'mrp', b.mrp, 'qty', b.qty, 'disc', b."lineDiscPct",
-               'hsn', coalesce(b.hsn, (SELECT a.hsn FROM articles a WHERE a.hsn <> '' AND upper(btrim(a."artCode")) = upper(btrim(b."artNumber")) LIMIT 1))) ORDER BY b.id)
-                      FILTER (WHERE b.id IS NOT NULL), '[]') AS lines
-      FROM orders o LEFT JOIN bill_lines b ON b."orderId" = o.id
-      WHERE o.id IN (SELECT (x)::int FROM json_array_elements_text(${JSON.stringify(ids)}::json) x)
-      GROUP BY o.id ORDER BY o."billedAt" NULLS LAST, o.id`),
-  ])
+  const [{ template, sender, senderError }, bills] = await Promise.all([loadSettings(), loadBillsForFile(db, ids)])
   if (!sender) throw new BillEmailError(senderError ?? 'Bill email is not set up.')
-  const bills = billRows.rows
-  const missing = ids.filter((id) => !bills.some((b) => b.id === id))
-  if (missing.length) throw new BillEmailError('Some bills were not found. Refresh and try again.')
-  const notBilled = bills.filter((b) => !BILLED.includes(b.status))
-  if (notBilled.length) throw new BillEmailError(`Not billed yet: ${notBilled.map((b) => b.orderNumber).join(', ')}`)
-  const empty = bills.filter((b) => b.lines.length === 0)
-  if (empty.length) throw new BillEmailError(`No bill lines saved for ${empty.map((b) => b.orderNumber).join(', ')}`)
-
-  const prepared = await Promise.all(bills.map(async (b) => {
-    const lines: MrpLine[] = b.lines.map((l) => ({ artNumber: l.artNumber, mrp: Number(l.mrp), qty: Number(l.qty), hsn: l.hsn, disc: Number(l.disc) }))
-    // The bill's line discount (each row may have its own: item-wise, 2 Dec 2026).
-    const disc = b.billDisc != null ? Number(b.billDisc) : Number(b.lines[0]?.disc ?? 30)
-    const amounts = b.amounts ? amountsFromRow(b.amounts) : amountsFromLines(lines, disc, 'intra_state')
-    const pdf = await buildBillPdf({
-      vendor: { name: b.shopkeeperName, phone: b.shopkeeperPhone, address: b.shopkeeperAddress, gstin: b.partyGstin },
-      order: { orderNumber: b.billNo || b.orderNumber, billedAt: b.billedAt }, lines, lineDiscPct: disc, template, amounts,
-    })
-    return { b, no: b.billNo || b.orderNumber, pdf, pairs: amounts.totalQty, net: rupees(amounts.grandTotalPaise) }
-  }))
+  const pdfs = await billPdfs(bills, template)
+  const prepared = bills.map((b, i) => ({ b, no: b.no, pdf: pdfs[i], pairs: b.amounts.totalQty, net: rupees(b.amounts.grandTotalPaise) }))
 
   const one = prepared.length === 1
-  const party = one ? prepared[0].b.shopkeeperName : `${new Set(prepared.map((x) => x.b.shopkeeperName)).size === 1 ? prepared[0].b.shopkeeperName : 'your shop'}`
+  const party = one ? prepared[0].b.party : `${new Set(prepared.map((x) => x.b.party)).size === 1 ? prepared[0].b.party : 'your shop'}`
   const subject = one ? `Bill ${prepared[0].no} — ${template.shopName}` : `${prepared.length} bills — ${template.shopName}`
-  const inr = (n: number) => `Rs. ${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-  const date = (d: string | null) => (d ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '')
-  const listText = prepared.map((x) => `- Bill ${x.no}, ${date(x.b.billedAt)}: ${x.pairs} pairs, ${inr(x.net)}`).join('\n')
-  const listHtml = prepared.map((x) => `<tr><td style="padding:4px 12px 4px 0">Bill ${escapeHtml(x.no)}</td><td style="padding:4px 12px 4px 0">${escapeHtml(date(x.b.billedAt))}</td><td style="padding:4px 12px 4px 0;text-align:right">${x.pairs} pairs</td><td style="padding:4px 0;text-align:right"><b>${escapeHtml(inr(x.net))}</b></td></tr>`).join('')
+  const listText = prepared.map((x) => `- Bill ${x.no}, ${billDate(x.b.billedAt)}: ${x.pairs} pairs, ${inr(x.net)}`).join('\n')
+  const listHtml = prepared.map((x) => `<tr><td style="padding:4px 12px 4px 0">Bill ${escapeHtml(x.no)}</td><td style="padding:4px 12px 4px 0">${escapeHtml(billDate(x.b.billedAt))}</td><td style="padding:4px 12px 4px 0;text-align:right">${x.pairs} pairs</td><td style="padding:4px 0;text-align:right"><b>${escapeHtml(inr(x.net))}</b></td></tr>`).join('')
   const contact = [template.phone && `Ph ${template.phone}`, template.email].filter(Boolean).join(' · ')
 
   await sendMail(sender, {
@@ -189,13 +155,9 @@ async function sendBills(u: SessionUser, input: { orderIds: number[]; to: string
   if (rememberId) await db.execute(sql`UPDATE retailers SET email = ${to.join(', ')}, "updatedAt" = now() WHERE id = ${rememberId}`)
   await audit(db, {
     actor: { id: u.id, name: u.name }, action: 'bill.emailed', entityType: 'order', entityId: bills.map((b) => b.id).join(','),
-    after: { to, from: sender.email, bills: bills.map((b) => b.billNo || b.orderNumber), rememberedOn: rememberId },
+    after: { to, from: sender.email, bills: bills.map((b) => b.no), rememberedOn: rememberId },
   })
   return { ok: true, sentTo: to, bills: bills.length }
-}
-
-function cleanIds(ids: number[]): number[] {
-  return [...new Set((ids ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))]
 }
 
 function escapeHtml(s: string): string {

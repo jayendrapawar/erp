@@ -158,20 +158,18 @@ export async function buildBillPdf(input: BillPdfInput): Promise<Uint8Array> {
   }
 
   let n = 0
-  let prevArt = ''
   pages.forEach((rows, p) => {
     const pg = doc.addPage([A4.w, A4.h])
     let y = drawTop(pg, p + 1, pages.length)
-    rows.forEach((l, j) => {
+    rows.forEach((l) => {
       n++
       const d = lineDiscOf(l, input.lineDiscPct)
       const rate = ratePaise(l.mrp, d) / 100 // exactly the rate the totals use
       if (itemDisc) right(pg, `${Number(d.toFixed(2))}%`, col.discR, y + 4, 9)
       y -= ROW
       text(pg, String(n), col.n, y + 4, 8.5, font, GREY)
-      if (l.artNumber !== prevArt || j === 0) text(pg, l.artNumber, col.art, y + 4, 9, bold)
+      text(pg, l.artNumber, col.art, y + 4, 9, bold) // on every row, also another MRP of the same article (owner, 14 Dec 2026)
       if (l.hsn) text(pg, l.hsn, col.hsn, y + 4, 8.5, font, GREY)
-      prevArt = l.artNumber
       right(pg, l.mrp > 0 ? money(l.mrp) : '-', col.mrpR, y + 4, 9)
       center(pg, String(l.qty), col.qtyC, y + 4, 10, bold)
       right(pg, money(rate), col.rateR, y + 4, 9)

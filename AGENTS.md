@@ -16,8 +16,8 @@
 
 ## Database
 
-* Local development must use the Neon development branch.
-* Never connect local development to production.
+* Local development and testing use the TEST database: the old production database (Neon endpoint ep-royal-tooth-b3ub6jie, `.env.local`; also the Vercel Preview and Development settings). Its customers' phone numbers and e-mails are dummies.
+* The LIVE database is the Neon project green-brook-45938907 (endpoint ep-fancy-feather-biuadaj5, `.env.neon`; Vercel Production only). Never connect local development or tests to it.
 * Never run destructive SQL or database migrations without explaining them and getting approval.
 * Explain schema changes before applying them.
 
@@ -35,7 +35,7 @@
 
 ## Permanent project requirements
 * 
-* \### Neon Free plan (production and development share one project)
+* \### Neon Free plan (live and test are separate projects in separate Neon accounts)
 * \- 100 CU-hours/month, 1 GB storage, 5 GB transfer/month, autoscale up to 2 CU, compute suspends after 5 min idle.
 * \- Never assume the database stays warm or can be upgraded. Design for cold starts.
 * 

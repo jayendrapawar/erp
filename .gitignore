@@ -27,3 +27,4 @@ yarn-error.log*
 next-env.d.ts
 # database backups (contain business data; never commit)
 /backups/
+.neon

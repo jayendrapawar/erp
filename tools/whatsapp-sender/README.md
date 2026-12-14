@@ -4,6 +4,11 @@ Sends the shopkeeper's WhatsApp receipt when a salesman records money with **Col
 correction when the office marks it **Not handed over**. It sends from the shop's own WhatsApp
 as a *linked device*, the way the old ERP sends bills.
 
+It also sends **bills** (from 14 Dec 2026). In Biller → Receipts, tick the bills, tap
+**WhatsApp**, then **Send from office WhatsApp**. Each bill goes to its party as a PDF with a short
+text. This button only appears once this program is set up for the live app. The database needs
+migration 0041 first. Copy the new `sender.mjs` to this PC, then restart the program.
+
 The app only puts the messages in a queue. This program picks them up and sends them. It must be
 running on this PC for receipts to go out. While it's off, asleep or without internet, receipts
 wait in the queue and go out once it's back. Messages older than 30 days are not sent.
