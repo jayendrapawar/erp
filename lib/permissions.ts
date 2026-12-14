@@ -47,6 +47,10 @@ export const PERMISSIONS = {
   // see the check; only an admin applies the stock fixes or removes a list.
   'cartons.lists': ['admin', 'supervisor', 'accountant'],
   'cartons.lists.fix': ['admin'],
+  // WhatsApp stock photos (owner, 15 Dec 2026; /inventory/photos): share in-stock photos from the
+  // phone; only an admin sets the office PC's automatic sending to the WhatsApp groups.
+  'stockphotos.share': ['admin', 'supervisor', 'accountant', 'salesman'],
+  'stockphotos.groups': ['admin'],
   'articles.view': STAFF,
   'articles.edit': ['admin', 'accountant'],
   'articles.delete': ['admin'],
