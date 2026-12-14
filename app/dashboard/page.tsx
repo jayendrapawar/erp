@@ -16,5 +16,5 @@ export default async function Dashboard() {
   if (!u) redirect('/sign-in')
   if (!hasPermission(u.roles, 'inventory.view')) redirect('/home')
 
-  return <StocktakeReportPage today={istToday()} canSeeAll={hasPermission(u.roles, 'stocktake.report.all')} />
+  return <StocktakeReportPage today={istToday()} canSeeAll={hasPermission(u.roles, 'stocktake.report.all')} canCartonLists={hasPermission(u.roles, 'cartons.lists')} />
 }

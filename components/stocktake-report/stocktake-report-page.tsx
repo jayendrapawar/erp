@@ -7,7 +7,7 @@
 
 import Link from 'next/link'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Download, Package, RefreshCw, WifiOff } from 'lucide-react'
+import { ArrowLeft, Boxes, Download, Package, RefreshCw, WifiOff } from 'lucide-react'
 import { PageHeader } from '@/app/orders/_components/shared'
 import { PageNav } from '@/components/page-nav'
 import { card, getJson, inputCls, n } from '@/components/reports/shared'
@@ -54,7 +54,7 @@ function assignSeries(rep: StocktakeReport): { series: BarSeries[]; keyOf: (who:
   return { series, keyOf: (who) => (keep.has(who) ? who : '__others') }
 }
 
-export function StocktakeReportPage({ today, canSeeAll }: { today: string; canSeeAll: boolean }) {
+export function StocktakeReportPage({ today, canSeeAll, canCartonLists = false }: { today: string; canSeeAll: boolean; canCartonLists?: boolean }) {
   const online = useOnline()
   const [day, setDayState] = useState(today)
   const [rep, setRep] = useState<StocktakeReport | null>(null)
@@ -140,6 +140,11 @@ export function StocktakeReportPage({ today, canSeeAll }: { today: string; canSe
             className={`flex h-9 items-center gap-1.5 rounded-lg border border-border px-3 text-sm font-semibold hover:bg-muted ${online ? '' : 'pointer-events-none opacity-50'}`}>
             <Download className="h-4 w-4" />Excel
           </a>
+          {canCartonLists && (
+            <Link href="/inventory/cartons" className="flex h-9 items-center gap-1.5 rounded-lg border border-border px-3 text-sm font-semibold hover:bg-muted">
+              <Boxes className="h-4 w-4" />Carton lists
+            </Link>
+          )}
         </div>
       </div>
 
