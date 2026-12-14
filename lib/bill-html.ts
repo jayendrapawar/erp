@@ -254,7 +254,8 @@ function billBody(o: BuildInvoiceOptions, shopT: BillTemplate): string {
   const v = o.vendor
   const shopLine = [t.address, t.gstin && `GSTIN ${t.gstin}`, t.phone && `Ph ${t.phone}`, t.email].filter(Boolean).map(esc).join(' · ')
 
-  // Lines grouped by article: the article name once per group.
+  // Lines grouped by article; the article name on every row, also the rows of the same article at
+  // another MRP (owner, 14 Dec 2026).
   const groups = new Map<string, MrpLine[]>()
   for (const l of o.lines) groups.set(l.artNumber, [...(groups.get(l.artNumber) ?? []), l])
   let n = 0
@@ -265,7 +266,7 @@ function billBody(o: BuildInvoiceOptions, shopT: BillTemplate): string {
     const d = lineDiscOf(l, lineDiscPct)
     const rate = ratePaise(l.mrp, d) / 100 // exactly the rate the totals use
     return `<tr data-art="${esc(art)}"${i === 0 && n > 1 ? ' class="group"' : ''}>
-      <td class="c">${n}</td><td class="art">${i === 0 ? esc(art) : ''}</td>${isA5 ? '' : `<td class="hsn">${esc(l.hsn ?? '')}</td>`}
+      <td class="c">${n}</td><td class="art">${esc(art)}</td>${isA5 ? '' : `<td class="hsn">${esc(l.hsn ?? '')}</td>`}
       <td class="n">${l.mrp > 0 ? fmt(l.mrp) : '—'}</td>${itemDisc ? `<td class="c">${pctTxt(d)}%</td>` : ''}<td class="qty">${l.qty}</td>
       <td class="n">${fmt(rate)}</td><td class="n">${fmt(rate * l.qty)}</td></tr>`
   }).join('')).join('')

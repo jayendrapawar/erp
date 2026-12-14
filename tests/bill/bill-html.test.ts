@@ -42,6 +42,13 @@ test('bill pages like the old ERP: page script, page height per paper size, arti
   assert.ok(a4.includes('data-ph="276"') && a5.includes('data-ph="195"'))
   assert.ok(a4.includes('<script>') && a4.includes("'Continued on page '"))
   assert.equal((a4.match(/data-art="PUG0"/g) ?? []).length, 10)   // the name to repeat at the top of a page
+  assert.equal((a4.match(/<td class="art">PUG0<\/td>/g) ?? []).length, 10) // printed on every row (owner, 14 Dec 2026)
+})
+
+test('an article at two MRPs prints its name on both rows (owner, 14 Dec 2026)', () => {
+  const two = [{ artNumber: 'FL0330G', mrp: 229.5, qty: 4 }, { artNumber: 'FL0330G', mrp: 244.5, qty: 4 }]
+  const html = buildInvoiceHtml({ vendor: { name: 'X' }, order: { orderNumber: 'B-1' }, lines: two, template: DEFAULT_BILL_TEMPLATE })
+  assert.equal((html.match(/<td class="art">FL0330G<\/td>/g) ?? []).length, 2)
 })
 
 test('saved amounts print exactly: without GST, round-off, walk-in (migration 0017)', async () => {
