@@ -77,6 +77,10 @@ async function main() {
         `select column_name from information_schema.columns where table_schema=$1 and table_name=$2`, [schema, n],
       )).rows.map((r) => r.column_name))
       const cols = (manifest.tables[n].columns as Array<{ column_name: string }>).map((x) => x.column_name).filter((x) => liveCols.has(x))
+      // json / jsonb columns: every value is sent as JSON text (a JSON string such as "on" must be quoted).
+      const jsonCols = new Set((manifest.tables[n].columns as Array<{ column_name: string; data_type?: string }>).filter((x) => /json/.test(x.data_type ?? '')).map((x) => x.column_name))
+      // Postgres arrays (text[] …): passed as JS arrays, which the driver turns into array literals.
+      const arrayCols = new Set((manifest.tables[n].columns as Array<{ column_name: string; data_type?: string }>).filter((x) => x.data_type === 'ARRAY').map((x) => x.column_name))
       const dropped = (manifest.tables[n].columns as Array<{ column_name: string }>).map((x) => x.column_name).filter((x) => !liveCols.has(x))
       if (dropped.length) log(`  ${n}: columns no longer present, skipped: ${dropped.join(', ')}`)
       for (let i = 0; i < rows.length; i += 500) {
@@ -84,7 +88,7 @@ async function main() {
         const params: unknown[] = []
         const values = batch.map((r) => `(${cols.map((col) => {
           const v = r[col]
-          params.push(v !== null && typeof v === 'object' && !(v instanceof Date) ? JSON.stringify(v) : v)
+          params.push(v === null || v === undefined ? null : arrayCols.has(col) && Array.isArray(v) ? v : jsonCols.has(col) || (typeof v === 'object' && !(v instanceof Date)) ? JSON.stringify(v) : v)
           return `$${params.length}`
         }).join(',')})`).join(',')
         await c.query(`INSERT INTO "${n}" (${cols.map((x) => `"${x}"`).join(',')}) OVERRIDING SYSTEM VALUE VALUES ${values}`, params)
