@@ -1,8 +1,8 @@
 # Carton ↔ box links from Relaxo (design)
 
-Status: steps 1–4 built on development, 14 Dec 2026 (migration 0040_carton_box_lists, **not applied
-anywhere yet**). Step 5 (everyday rules) not built. Screen: Stocktake → Reports → **Carton lists**
-(`/inventory/cartons`).
+Status: LIVE. Steps 1–4 (Carton lists screen, Stocktake → Reports → **Carton lists**, `/inventory/cartons`)
+live 14 Dec 2026 (main de20889, migration 0040 on production). Step 5 for the **scanner** built 14 Dec 2026
+(below); Receive (Purchases) does not use the lists (owner: lists come only until the stocktake is done).
 
 ## The problem today
 
@@ -136,6 +136,24 @@ joins. No polling, no cache, no new service.
 3. Check screen (read only) — **useful on its own**: shows how many pairs are counted twice today.
 4. Apply / Undo fixes.
 5. Everyday rules (carton scan from list, box scan moves from carton, Receive).
+
+## Scanner with Relaxo lists (built 14 Dec 2026)
+
+- **Carton scan:** when the carton's list was uploaded, the card shows "Relaxo's list of this carton"
+  (pairs per size) and the Sealed button counts exactly those, no assortment to choose. Boxes of it already
+  scanned, sold or received on their own come off the carton in the same transaction ("the carton adds 10").
+  The worker can still count it another way if the carton does not match; Carton lists then shows the
+  difference for the admin. A list with another article/colour or a size outside the label's range is not
+  offered (the card says why).
+- **Box scan:** a box of a counted carton in a list moves carton → scanned (−1 carton, +1 scanned; the
+  phone shows "From a counted carton — moved, not added"). Undoing the scan puts it back in the carton. Only
+  that box is settled: other fixes of the carton (sold boxes, sizes) wait for an admin's Apply.
+- A box of a carton nobody counted is an ordinary loose pair.
+- Code: `lib/inventory/carton-list-settle.ts` (settleFixes, listedCarton) used by `stocktake-carton.ts`
+  (count `fromList`) and `scan-service.ts` (recordBoxScan, voidScanEvent). Cost: one indexed read per box
+  scan (`carton_boxes.boxKey`); ~6 statements more only when the box is listed.
+- Tested on production inside a transaction that is always rolled back (made-up article ZZT999G), because
+  the development database branch had expired; `tests/db/carton-lists.test.ts` covers the same for a dev DB.
 
 ## Owner decisions (14 Dec 2026)
 

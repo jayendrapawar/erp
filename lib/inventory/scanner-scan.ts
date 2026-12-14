@@ -92,7 +92,9 @@ export async function scannerScan(db: Db, actor: Actor, input: ScannerScanInput)
     item: {
       key: `scan:${e.id}`, id: e.id, eventId: e.clientEventId, type: 'box', articleCode: e.articleCode, colourCode: e.colourCode, size: e.sizeLabel,
       articleName: names?.artName ?? null, colourName: names?.color ?? null, pairs: e.quantity, mrp: e.mrp,
-      resolution: e.resolution, userName: e.userName, at: e.createdAt.toISOString(), detail: null,
+      resolution: e.resolution, userName: e.userName, at: e.createdAt.toISOString(),
+      // Relaxo list: the box was inside a counted carton — its pair moved out of the carton, not added.
+      detail: out.status === 'saved' && out.fromCarton ? 'From a counted carton — moved, not added' : null,
     },
   }
 }

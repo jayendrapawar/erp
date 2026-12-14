@@ -1624,5 +1624,10 @@
   "Boxes and sealed cartons counted during the stocktake whose article, colour or size is not in the master. They are saved but not counted in stock until linked. Linking (or adding the article or size) posts all of them at once; nobody needs to rescan.": "स्टॉक गिनती में गिने गए वे बॉक्स और सील कार्टन जिनका आर्टिकल, कलर या साइज़ मास्टर में नहीं है। ये सेव हैं पर लिंक होने तक स्टॉक में नहीं गिने जाते। लिंक करने (या आर्टिकल/साइज़ जोड़ने) पर सब एक साथ जुड़ जाते हैं; दोबारा स्कैन नहीं करना पड़ता।",
   "Only on sealed cartons: add it with Add article. The cartons go into stock then.": "सिर्फ़ सील कार्टन पर: इसे 'आर्टिकल जोड़ें' से जोड़ें। तब कार्टन स्टॉक में आ जाएँगे।",
   "{0} pairs ({1} sealed carton)": "{0} जोड़ी ({1} सील कार्टन)",
-  "{0} pairs ({1} sealed cartons)": "{0} जोड़ी ({1} सील कार्टन)"
+  "{0} pairs ({1} sealed cartons)": "{0} जोड़ी ({1} सील कार्टन)",
+  "Relaxo's list of this carton": "इस कार्टन की रिलैक्सो सूची",
+  "{0} of these pairs are already scanned or sold — the carton adds {1}.": "इनमें से {0} जोड़ी पहले से स्कैन या बिक चुकी हैं — कार्टन {1} जोड़ी जोड़ेगा।",
+  "The carton does not match this list — count it another way": "कार्टन इस सूची से मेल नहीं खाता — दूसरे तरीके से गिनें",
+  "Use Relaxo's list": "रिलैक्सो की सूची इस्तेमाल करें",
+  "From a counted carton — moved, not added": "गिने हुए कार्टन का जोड़ा — कार्टन से निकाला, दोबारा नहीं जोड़ा"
 }

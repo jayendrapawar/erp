@@ -26,9 +26,10 @@ earlier invoices when known).
 - One active row per carton label, shared with receiving: a label counted at stocktake cannot be
   received on a bill (Receive says "Already counted in stocktake…") nor counted again, and a received
   carton cannot be counted.
-- A box later scanned from the carton moves **carton → scanned** (−1 / +1), as for received cartons.
-- Only **sealed** cartons may be counted. A box scanned *before* its carton label cannot be detected
-  (box serials are not linked to the carton): the card says so.
+- A box scanned from a carton is only linked to it through **Relaxo's box list** (Carton lists,
+  docs/architecture/carton-box-links.md): then it moves **carton → scanned** (−1 / +1), and a carton counted from
+  its list leaves out boxes already scanned or sold. Without a list a box scan always adds a pair (owner, 9 Dec 2026).
+- Only **sealed** cartons may be counted.
 - Expected on an open bill → the card warns: receive it in Purchases → Receive instead.
 - Article or a size not in the master → admins add it on the card; everyone else counts it as
   **waiting** (below).
