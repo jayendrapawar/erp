@@ -1,10 +1,11 @@
 // WhatsApp stock photos (owner, 15 Dec 2026; docs/architecture/stock-photos.md). Pure: used by the
 // server (list, office-PC runs), the phone screen and the tests.
 //
-// One photo = one article name + colour (as in the shop), with a strip printed under it: name,
-// colour, MRP, the sizes in stock and the sizes still to come on an open Relaxo bill ("Arriving").
-// Only article colours with a photo and with stock or pairs on order appear. Pairs on order only =
-// "ARRIVING SOON". Extra discount (Master → Shop) = a red "EXTRA n% OFF".
+// One photo = one article name + colour (as in the shop; its MAIN photo only), with a strip printed
+// under it: name, colour, MRP, the sizes in stock, the sizes still to come on an open Relaxo bill
+// ("Arriving") and stock still carrying an older, lower MRP ("Old MRP ₹299: 6 7"). Only article
+// colours with a photo and with stock or pairs on order appear. Pairs on order only = "ARRIVING
+// SOON". Extra discount (Master → Shop) = a red "EXTRA n% OFF".
 
 export const SEGMENT_ORDER = ['Gents', 'Ladies', 'Kids', 'Baby']
 
@@ -13,11 +14,14 @@ export interface StockPhotoRange {
   code: string
   segment: string | null
   type: string | null
+  /** Latest MRP (lib/shop/latest-mrp.ts). */
   mrp: number | null
   /** Sizes with pairs in stock, in size order. */
   inStock: string[]
   /** Sizes only on an open Relaxo bill (not in stock), in size order. */
   arriving: string[]
+  /** Stock whose box / carton label shows an MRP below the latest one: per old MRP, its sizes. */
+  oldMrp: Array<{ mrp: number; sizes: string[] }>
 }
 
 export interface StockPhotoItem {
@@ -33,78 +37,100 @@ export interface StockPhotoItem {
   discountPct: number | null
 }
 
-/** The ticks. A photo goes when ANY tick matches it; the same photo is never sent twice. */
+/**
+ * What to send: one quick choice, narrowed by division / Gents-Ladies / type (empty = any), minus
+ * photos left out by hand. Segment and type must hold for the same size range (Gents + Shoes = men's
+ * shoes, not a ladies' shoe that also has a gents sandal code).
+ */
+export type PhotoShow = 'all' | 'discounted' | 'oldMrp' | 'arriving'
 export interface PhotoPicks {
-  all: boolean
+  show: PhotoShow
   divisions: string[]
-  /** "Gents|Sandal" = segment + shop type. */
-  kinds: string[]
-  discounted: boolean
+  segments: string[]
+  types: string[]
+  /** Photo keys left out by hand. */
+  exclude: string[]
 }
 
-export const NO_PICKS: PhotoPicks = { all: false, divisions: [], kinds: [], discounted: false }
+export const SHOWS: Array<{ value: PhotoShow; label: string; hint: string }> = [
+  { value: 'all', label: 'Everything', hint: 'in stock or arriving' },
+  { value: 'discounted', label: 'Discounted', hint: 'extra discount in the shop' },
+  { value: 'oldMrp', label: 'Old MRP', hint: 'stock at a lower, older MRP' },
+  { value: 'arriving', label: 'Arriving soon', hint: 'only on Relaxo order' },
+]
 
-export const kindKey = (segment: string, type: string) => `${segment}|${type}`
+export const ALL_PICKS: PhotoPicks = { show: 'all', divisions: [], segments: [], types: [], exclude: [] }
+/** Kept for callers of the first version: "nothing chosen" is now simply Everything. */
+export const NO_PICKS = ALL_PICKS
 
 export function cleanPicks(v: unknown): PhotoPicks {
   const x = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>
-  const list = (a: unknown) => (Array.isArray(a) ? [...new Set(a.map((s) => String(s ?? '').trim().slice(0, 60)).filter(Boolean))].slice(0, 60) : [])
-  return { all: x.all === true, divisions: list(x.divisions), kinds: list(x.kinds).filter((k) => k.includes('|')), discounted: x.discounted === true }
+  const list = (a: unknown, max = 60) => (Array.isArray(a) ? [...new Set(a.map((s) => String(s ?? '').trim().slice(0, 200)).filter(Boolean))].slice(0, max) : [])
+  const show = SHOWS.some((s) => s.value === x.show) ? (x.show as PhotoShow) : 'all'
+  return { show, divisions: list(x.divisions), segments: list(x.segments), types: list(x.types), exclude: list(x.exclude, 2000) }
 }
 
-export const hasPicks = (p: PhotoPicks) => p.all || p.divisions.length > 0 || p.kinds.length > 0 || p.discounted
+/** Something can be sent (the choice is never empty by itself; only leaving everything out empties it). */
+export const hasPicks = (p: PhotoPicks) => Boolean(p)
+
+const inStock = (i: StockPhotoItem) => i.ranges.some((r) => r.inStock.length > 0)
+
+function showMatches(i: StockPhotoItem, show: PhotoShow): boolean {
+  if (show === 'discounted') return Boolean(i.discountPct)
+  if (show === 'oldMrp') return i.ranges.some((r) => r.oldMrp.length > 0)
+  if (show === 'arriving') return !inStock(i)
+  return true
+}
+
+function narrowMatches(i: StockPhotoItem, p: Pick<PhotoPicks, 'divisions' | 'segments' | 'types'>): boolean {
+  if (p.divisions.length && !(i.division && p.divisions.includes(i.division))) return false
+  if (!p.segments.length && !p.types.length) return true
+  return i.ranges.some((r) => (!p.segments.length || (r.segment != null && p.segments.includes(r.segment)))
+    && (!p.types.length || (r.type != null && p.types.includes(r.type))))
+}
 
 export function matchesPicks(item: StockPhotoItem, p: PhotoPicks): boolean {
-  if (p.all) return true
-  if (p.discounted && item.discountPct) return true
-  if (item.division && p.divisions.includes(item.division)) return true
-  return item.ranges.some((r) => r.segment && r.type && p.kinds.includes(kindKey(r.segment, r.type)))
+  return showMatches(item, p.show) && narrowMatches(item, p) && !p.exclude.includes(item.key)
 }
 
-export const pickItems = (items: StockPhotoItem[], p: PhotoPicks) => items.filter((i) => matchesPicks(i, p))
+export const pickItems = (items: StockPhotoItem[], p: PhotoPicks) => {
+  const out = new Set(p.exclude)
+  return items.filter((i) => !out.has(i.key) && showMatches(i, p.show) && narrowMatches(i, p))
+}
 
-/** Short words for the ticks: "Everything", "Sparx, Gents · Sandal, Discounted". */
+/** Short words for a choice: "Everything", "Old MRP · Sparx · Gents · Shoes (2 left out)". */
 export function picksText(p: PhotoPicks): string {
-  if (p.all) return 'Everything'
-  const parts = [...p.divisions, ...p.kinds.map((k) => k.replace('|', ' · ')), ...(p.discounted ? ['Discounted'] : [])]
-  return parts.length ? parts.join(', ') : 'Nothing ticked'
+  const parts = [SHOWS.find((s) => s.value === p.show)?.label ?? 'Everything', ...p.divisions, ...p.segments, ...p.types]
+  return parts.join(' · ') + (p.exclude.length ? ` (${p.exclude.length} left out)` : '')
 }
 
+export interface Facet { name: string; count: number }
 export interface PickMenu {
-  total: number
-  divisions: Array<{ name: string; count: number }>
-  /** Per segment (Gents, Ladies …) its shop types. */
-  segments: Array<{ segment: string; types: Array<{ type: string; count: number }> }>
-  discounted: number
-  /** Photos without a shop type (Master → Shop → Types) — no Gents / Ladies tick reaches them. */
+  /** Per quick choice: photos it gives with the current narrowing. */
+  shows: Record<PhotoShow, number>
+  /** Per chip: photos with that chip added (the other groups' chips kept). */
+  divisions: Facet[]
+  segments: Facet[]
+  types: Facet[]
+  /** Photos without a shop type (Master → Shop → Types): no Type chip reaches them. */
   noType: number
 }
 
-/** What the tick menu offers, with counts. */
-export function pickMenu(items: StockPhotoItem[]): PickMenu {
-  const div = new Map<string, number>()
-  const seg = new Map<string, Map<string, number>>()
-  let discounted = 0, noType = 0
-  for (const i of items) {
-    if (i.division) div.set(i.division, (div.get(i.division) ?? 0) + 1)
-    if (i.discountPct) discounted++
-    const kinds = new Set(i.ranges.filter((r) => r.segment && r.type).map((r) => kindKey(r.segment!, r.type!)))
-    if (kinds.size === 0) noType++
-    for (const k of kinds) {
-      const [s, t] = k.split('|')
-      const m = seg.get(s) ?? new Map<string, number>()
-      m.set(t, (m.get(t) ?? 0) + 1)
-      seg.set(s, m)
-    }
-  }
-  const segRank = (s: string) => (SEGMENT_ORDER.indexOf(s) + 1) || 99
+const segRank = (s: string) => (SEGMENT_ORDER.indexOf(s) + 1) || 99
+
+/** The choices with live counts (faceted: each group counted as if its own chips were empty). */
+export function pickMenu(items: StockPhotoItem[], p: PhotoPicks = ALL_PICKS): PickMenu {
+  const shown = items.filter((i) => showMatches(i, p.show))
+  const count = (list: StockPhotoItem[], over: Partial<PhotoPicks>) => list.filter((i) => narrowMatches(i, { ...p, ...over })).length
+  const values = (f: (i: StockPhotoItem) => Array<string | null>) => [...new Set(items.flatMap((i) => f(i)).filter((v): v is string => !!v))]
+  const facet = (names: string[], key: 'divisions' | 'segments' | 'types') =>
+    names.map((name) => ({ name, count: count(shown, { [key]: [name] }) }))
   return {
-    total: items.length,
-    divisions: [...div].map(([name, count]) => ({ name, count })).sort((a, b) => a.name.localeCompare(b.name)),
-    segments: [...seg].sort((a, b) => segRank(a[0]) - segRank(b[0]) || a[0].localeCompare(b[0]))
-      .map(([segment, m]) => ({ segment, types: [...m].map(([type, count]) => ({ type, count })).sort((a, b) => a.type.localeCompare(b.type)) })),
-    discounted,
-    noType,
+    shows: Object.fromEntries(SHOWS.map((s) => [s.value, count(items.filter((i) => showMatches(i, s.value)), {})])) as Record<PhotoShow, number>,
+    divisions: facet(values((i) => [i.division]).sort((a, b) => a.localeCompare(b)), 'divisions'),
+    segments: facet(values((i) => i.ranges.map((r) => r.segment)).sort((a, b) => segRank(a) - segRank(b) || a.localeCompare(b)), 'segments'),
+    types: facet(values((i) => i.ranges.map((r) => r.type)).sort((a, b) => a.localeCompare(b)), 'types'),
+    noType: items.filter((i) => !i.ranges.some((r) => r.type)).length,
   }
 }
 
@@ -169,7 +195,7 @@ export interface CardLayout {
 
 export const CARD_WIDTH = 1080
 const PAD = 40
-const INK = '#111827', MUTED = '#4b5563', ARRIVE = '#b45309', RED = '#dc2626', BAND = '#f3f4f6'
+const INK = '#111827', MUTED = '#4b5563', ARRIVE = '#b45309', OLD = '#047857', RED = '#dc2626', BAND = '#f3f4f6'
 
 const sizesText = (s: string[]) => s.join('  ')
 const rupees = (v: number) => `₹${Math.round(v).toLocaleString('en-IN')}`
@@ -198,6 +224,7 @@ export function cardLayout(item: StockPhotoItem): CardLayout {
     }
     if (r.inStock.length) texts.push({ text: fit(`Sizes: ${sizesText(r.inStock)}`, 46), x: PAD, y: line(54), size: 42, bold: false, color: INK, anchor: 'start' })
     if (r.arriving.length) texts.push({ text: fit(`Arriving: ${sizesText(r.arriving)}`, 46), x: PAD, y: line(54), size: 42, bold: true, color: ARRIVE, anchor: 'start' })
+    for (const o of r.oldMrp) texts.push({ text: fit(`Old MRP ${rupees(o.mrp)}: ${sizesText(o.sizes)}`, 46), x: PAD, y: line(54), size: 42, bold: true, color: OLD, anchor: 'start' })
   })
   const height = y + 34
   boxes.push({ x: 0, y: photoH, w: CARD_WIDTH, h: height - photoH, color: BAND, r: 0 })

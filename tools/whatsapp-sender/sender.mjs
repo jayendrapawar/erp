@@ -171,7 +171,10 @@ let ownJid = ''
 /** The WhatsApp groups this number is in ([{ id, name }]), sent to the app with "connected". */
 let myGroups = []
 const connectedStatus = () => ({ state: 'connected', phone: ownJid.split('@')[0], groups: myGroups })
+/** Last group list read (ms): WhatsApp answers rate-overlimit when it is asked too often. */
+let groupsReadAt = 0
 async function loadGroups(s) {
+  groupsReadAt = Date.now()
   try {
     const all = await s.groupFetchAllParticipating()
     myGroups = Object.values(all ?? {}).map((g) => ({ id: g.id, name: g.subject || g.id }))
@@ -206,10 +209,20 @@ async function connectWhatsApp() {
   })
   sock = s
   s.ev.on('creds.update', saveCreds)
-  // Added to (or removed from) a group: the app's list of groups follows.
-  const groupsChanged = async () => { if (s !== sock || !connected) return; await loadGroups(s); await postStatus(connectedStatus()) }
-  s.ev.on('groups.upsert', () => { groupsChanged().catch(() => {}) })
-  s.ev.on('groups.update', () => { groupsChanged().catch(() => {}) })
+  // Added to (or removed from) a group: the app's list of groups follows. Group events come in bursts
+  // (every subject or setting change of any group), so read the list again at most every 15 minutes.
+  let groupsTimer = null
+  const groupsChanged = () => {
+    if (groupsTimer) return
+    groupsTimer = setTimeout(async () => {
+      groupsTimer = null
+      if (s !== sock || !connected) return
+      // A reconnect soon after the last read keeps the list it has (rate-overlimit otherwise).
+      if (!myGroups.length || Date.now() - groupsReadAt > 15 * 60_000) await loadGroups(s)
+      await postStatus(connectedStatus())
+    }, Math.max(60_000, groupsReadAt + 15 * 60_000 - Date.now()))
+  }
+  s.ev.on('groups.upsert', groupsChanged)
   s.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (s !== sock) return // an old socket
     if (qr) {

@@ -2,13 +2,15 @@
 //
 // Every article colour with a photo that has pairs in stock or pairs still to come on an open Relaxo
 // bill (status expected / partial, cartons not yet received), grouped by article name + colour like
-// the shop. 2 queries in parallel (the list; the live extra discounts). Nothing is cached: stock
-// changes all day.
+// the shop. Old MRP: stock whose box / carton label shows an MRP below the latest one (MRP_STOCK, the
+// same lot rule as stock by made month). 2 queries in parallel (the list; the live extra discounts).
+// Nothing is cached: stock changes all day.
 
 import { sql } from 'drizzle-orm'
 import type { DbOrTx } from '@/lib/db/types'
 import { expandSizeRange, sizeSortOrders } from '@/lib/catalog/sizes'
 import { LATEST_MRP } from '@/lib/shop/latest-mrp'
+import { MRP_STOCK } from '@/lib/inventory/dated-stock'
 import { discountFor, productKey, todayInIndia, type ShopDiscount } from '@/lib/shop/store-model'
 import { sortItems, type StockPhotoItem, type StockPhotoRange } from './model'
 
@@ -27,12 +29,14 @@ type Row = {
   ordered: Array<{ f: string; t: string }> | null
   sizes: string[] | null
   mrp: string | null
+  /** Pairs in stock per size and label MRP. */
+  lots: Array<{ m: string | number; s: string; o: number }> | null
 }
 
 export async function buildStockPhotoList(db: DbOrTx, today = todayInIndia()): Promise<StockPhotoItem[]> {
   const [rows, discounts] = await Promise.all([
     db.execute<Row>(sql`
-      WITH bal AS (
+      WITH ${MRP_STOCK}, bal AS (
         SELECT s."articleId", s."sizeLabel" AS size, s."sortOrder" AS ord
         FROM stock_balances b JOIN article_sizes s ON s.id = b."skuId"
         GROUP BY s.id HAVING sum(b.quantity) > 0),
@@ -54,7 +58,9 @@ export async function buildStockPhotoList(db: DbOrTx, today = todayInIndia()): P
              (SELECT json_agg(bal.size ORDER BY bal.ord) FROM bal WHERE bal."articleId" = a.id) AS "inStock",
              pick.ordered,
              (SELECT json_agg(s."sizeLabel" ORDER BY s."sortOrder") FROM article_sizes s WHERE s."articleId" = a.id) AS sizes,
-             ${LATEST_MRP} AS mrp
+             ${LATEST_MRP} AS mrp,
+             (SELECT json_agg(json_build_object('m', ms.mrp, 's', s."sizeLabel", 'o', s."sortOrder"))
+                FROM mrp_stock ms JOIN article_sizes s ON s.id = ms."skuId" WHERE s."articleId" = a.id) AS lots
       FROM pick JOIN articles a ON a.id = pick.id
       LEFT JOIN catalog_articles c ON c.id = a."catalogArticleId"
       CROSS JOIN LATERAL (SELECT p.url, p.width, p.height FROM article_photos p WHERE p."articleId" = a.id ORDER BY p."sortOrder", p.id LIMIT 1) ph
@@ -111,5 +117,20 @@ function toRange(r: Row): StockPhotoRange | null {
   const all = [...new Set([...(r.sizes ?? []), ...coming])]
   const order = sizeSortOrders(all)
   const arriving = [...coming].sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999))
-  return { code: r.code, segment: r.segment, type: r.type, mrp: r.mrp == null ? null : Number(r.mrp), inStock, arriving }
+  const mrp = r.mrp == null ? null : Number(r.mrp)
+  return { code: r.code, segment: r.segment, type: r.type, mrp, inStock, arriving, oldMrp: oldMrpOf(r.lots ?? [], mrp, have) }
+}
+
+/** Sizes in stock at a label MRP below the latest one (half a rupee of slack), lowest MRP first. */
+function oldMrpOf(lots: NonNullable<Row['lots']>, latest: number | null, have: Set<string>): StockPhotoRange['oldMrp'] {
+  if (latest == null) return []
+  const by = new Map<number, Array<{ s: string; o: number }>>()
+  for (const l of lots) {
+    const m = Number(l.m)
+    if (!(m > 0 && m < latest - 0.5) || !have.has(l.s)) continue
+    const list = by.get(m) ?? []
+    if (!list.some((x) => x.s === l.s)) list.push({ s: l.s, o: l.o })
+    by.set(m, list)
+  }
+  return [...by].sort((a, b) => a[0] - b[0]).map(([m, list]) => ({ mrp: m, sizes: list.sort((a, b) => a.o - b.o).map((x) => x.s) }))
 }
