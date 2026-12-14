@@ -1,6 +1,6 @@
 // Shayona WhatsApp sender — runs on the office PC (owner, 10 Dec 2026).
 //
-// Sends the app's WhatsApp receipts from the shop's WhatsApp, as a linked device (QR scanned once,
+// Sends the app's WhatsApp receipts and bills (PDF, 14 Dec 2026) from the shop's WhatsApp, as a linked device (QR scanned once,
 // the way the old ERP sends bills). The app itself never talks to WhatsApp; see
 // lib/payments/whatsapp.ts, lib/settings/messages.ts and app/api/whatsapp/*.
 //
@@ -8,7 +8,8 @@
 //                  or a change in Master → Settings), at start, and at the start of sending hours.
 //                  Never on a timer, so the database (Neon) can sleep. Only while Gmail cannot be
 //                  reached: once an hour in sending hours.
-//   What to send:  GET  /api/whatsapp/outbox  → messages [{ id, to, text }] (to = 10 digits or 'self')
+//   What to send:  GET  /api/whatsapp/outbox  → messages [{ id, to, text, bill? }] (to = 10 digits or 'self')
+//                  GET  /api/whatsapp/bill?id=<id> → the PDF of a bill message (sent with text as caption)
 //                                               + config (hours, daily limit, Link again, Gmail changed)
 //   What happened: POST /api/whatsapp/outbox  { id, result: sent | retry | failed, error, sentTo }
 //   Which Gmail:   GET  /api/whatsapp/config  — the app's bill-email Gmail (at start / when it changed)
@@ -125,6 +126,17 @@ async function app(method, route, body) {
   })
   if (!res.ok) throw new Error(`App answered ${res.status}${res.status === 401 ? ' (SENDER_TOKEN does not match the app)' : res.status === 404 ? ' (WhatsApp is off in the app)' : ''}`)
   return res.json()
+}
+/** A bill message's PDF. A bill cancelled since it was queued answers 410/404: that one is given up. */
+async function billPdf(id) {
+  const res = await fetch(`${appUrl}/api/whatsapp/bill?id=${id}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) })
+  if (res.status === 404 || res.status === 410) {
+    const why = await res.json().catch(() => ({}))
+    return { gone: why.error || 'This bill can no longer be sent.' }
+  }
+  if (!res.ok) throw new Error(`App answered ${res.status} for the bill PDF`)
+  const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? `Bill-${id}.pdf`
+  return { pdf: Buffer.from(await res.arrayBuffer()), name }
 }
 async function report(id, result, extra = {}) {
   try { await app('POST', 'outbox', { id, result, ...extra }) } catch (e) { log(`Could not tell the app about message ${id}: ${e.message}`) }
@@ -332,7 +344,13 @@ async function drain(why) {
             await report(m.id, 'failed', { error: 'This number is not on WhatsApp.' })
             continue
           }
-          await sock.sendMessage(jid, { text: m.text })
+          if (m.bill) {
+            const f = await billPdf(m.id)
+            if (f.gone) { log(`Message ${m.id}: ${f.gone}`); await report(m.id, 'failed', { error: f.gone }); continue }
+            await sock.sendMessage(jid, { document: f.pdf, mimetype: 'application/pdf', fileName: f.name, caption: m.text })
+          } else {
+            await sock.sendMessage(jid, { text: m.text })
+          }
           markSent(m.id)
           count++
           log(`Message ${m.id} sent to ${m.to === 'self' ? "the shop's own chat (test)" : `+91 ${m.to}`}.`)
