@@ -217,8 +217,7 @@ async function connectWhatsApp() {
     groupsTimer = setTimeout(async () => {
       groupsTimer = null
       if (s !== sock || !connected) return
-      // A reconnect soon after the last read keeps the list it has (rate-overlimit otherwise).
-      if (!myGroups.length || Date.now() - groupsReadAt > 15 * 60_000) await loadGroups(s)
+      await loadGroups(s)
       await postStatus(connectedStatus())
     }, Math.max(60_000, groupsReadAt + 15 * 60_000 - Date.now()))
   }
@@ -239,7 +238,8 @@ async function connectWhatsApp() {
       ownJid = jidNormalizedUser(s.user?.id)
       try { fs.unlinkSync(file('qr.png')) } catch { /* none */ }
       log(`WhatsApp connected as +${ownJid.split('@')[0]}.`)
-      await loadGroups(s)
+      // A reconnect soon after the last read keeps the list it has (rate-overlimit otherwise).
+      if (!myGroups.length || Date.now() - groupsReadAt > 15 * 60_000) await loadGroups(s)
       await postStatus(connectedStatus())
       drain('WhatsApp connected')
     }
