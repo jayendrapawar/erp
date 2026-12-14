@@ -42,8 +42,13 @@ his **own** figures on his phone.
   keep their rate, so pay already worked out never changes. Locked by an advisory lock, audited
   (`setting.changed`). No migration.
 - **Sets**: the bill's scanned boxes per article + colour matched to Master → Sets with the pick
-  list's rule (`setLabel`: exactly a set, or a whole multiple). Boxes typed by hand have no size and
+  list's rule (`setLabel`: exactly a set, or a whole multiple), or a set with sizes swapped for a
+  short size (`setCount`, owner 13 Dec 2026: same pairs as k sets, only the set's sizes, every size
+  at least k pairs — e.g. 6x10 with 7 doubled instead of 8). Boxes typed by hand have no size and
   count as pairs only.
+- **Cut size**: every other scanned article + colour — its pairs, and the number of such
+  article-colour lines (`pickedKinds`). Shown on Orders → Picker as "pairs / lines"; stays with the
+  main picker on a shared bill, like sets.
 - **Divisions**: pairs per division from `bill_lines`, same article lookup as Sales.
 - **No picker named**: bills from before a picker had to be named, shown on their own row, no pay.
 - **My work** (picker's Orders screen): this week and this month — bills, pairs, pay — for the

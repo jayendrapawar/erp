@@ -840,6 +840,42 @@ export const cartonReceipts = pgTable('carton_receipts', {
   index('carton_receipts_waiting').on(t.articleCode, t.colourCode).where(sql`"waitingSizes" IS NOT NULL AND "postedAt" IS NULL AND status = 'active'`),
 ])
 
+// --- Carton ↔ box lists from Relaxo (migration 0040; docs/architecture/carton-box-links.md) ---
+
+export const cartonBoxImports = pgTable('carton_box_imports', {
+  id:        serial('id').primaryKey(),
+  fileName:  text('fileName').notNull().default(''),
+  boxes:     integer('boxes').notNull().default(0),
+  cartons:   integer('cartons').notNull().default(0),
+  userId:    text('userId').references(() => user.id, { onDelete: 'set null' }),
+  userName:  text('userName').notNull().default(''),
+  createdAt: timestamp('createdAt', { withTimezone: true }).notNull().defaultNow(),
+})
+
+/** One box of a Relaxo carton list, and the stock fix already applied for it (pairs per provenance). */
+export const cartonBoxes = pgTable('carton_boxes', {
+  id:           bigserial('id', { mode: 'number' }).primaryKey(),
+  importId:     integer('importId').notNull().references(() => cartonBoxImports.id),
+  cartonKey:    text('cartonKey').notNull(),
+  cartonRaw:    text('cartonRaw').notNull(),
+  boxKey:       text('boxKey').notNull(),
+  boxRaw:       text('boxRaw').notNull(),
+  articleCode:  text('articleCode').notNull().default(''),
+  colourCode:   text('colourCode').notNull().default(''),
+  sizeLabel:    text('sizeLabel').notNull().default(''),
+  mrp:          numeric('mrp', { precision: 10, scale: 2 }),
+  fixCarton:    integer('fixCarton').notNull().default(0),
+  fixScanned:   integer('fixScanned').notNull().default(0),
+  fixUnscanned: integer('fixUnscanned').notNull().default(0),
+  fixSeq:       integer('fixSeq').notNull().default(0),
+  fixedAt:      timestamp('fixedAt', { withTimezone: true }),
+  fixedBy:      text('fixedBy').references(() => user.id, { onDelete: 'set null' }),
+  createdAt:    timestamp('createdAt', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('carton_boxes_box').on(t.boxKey),
+  index('carton_boxes_carton').on(t.cartonKey),
+])
+
 // --- Payments: party ledger (migration 0017; docs/architecture/payments.md) ---
 
 /** Within the state (CGST + SGST), outside the state (IGST), or no GST. */

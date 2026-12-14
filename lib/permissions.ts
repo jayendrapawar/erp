@@ -43,6 +43,10 @@ export const PERMISSIONS = {
 
   'inventory.export': ['admin', 'supervisor', 'accountant'],
   'inventory.adjust': ['admin', 'supervisor'], // stock corrections on the Inventory screen
+  // Carton lists from Relaxo (owner, 14 Dec 2026): download our cartons, upload Relaxo's box lists and
+  // see the check; only an admin applies the stock fixes or removes a list.
+  'cartons.lists': ['admin', 'supervisor', 'accountant'],
+  'cartons.lists.fix': ['admin'],
   'articles.view': STAFF,
   'articles.edit': ['admin', 'accountant'],
   'articles.delete': ['admin'],

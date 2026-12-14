@@ -16,6 +16,7 @@ import { audit } from '@/lib/audit'
 import { parseQr } from '@/lib/qr/parser'
 import { normalizeArticleValue } from '@/lib/article-utils'
 import { mainLocationId } from '@/lib/inventory/ledger'
+import { cartonHasListFixes } from '@/lib/inventory/carton-list-guard'
 import { addDays, type ParsedBill } from './relaxo-bill'
 import { addArticleToAssortment } from '@/lib/catalog/assortment-store'
 import { expandSizeRange } from '@/lib/catalog/sizes'
@@ -558,9 +559,11 @@ export async function voidCartonReceipt(db: Db, actor: Actor, receiptId: number,
   const why = reason.trim()
   if (why.length < 3) throw new Error('Write a reason (at least 3 letters).')
   await db.transaction(async (tx) => {
-    const r = await tx.execute<{ billId: number | null; status: string }>(sql`SELECT "billId", status FROM carton_receipts WHERE id = ${receiptId} FOR UPDATE`)
+    const r = await tx.execute<{ billId: number | null; status: string; dedupeKey: string }>(sql`SELECT "billId", status, "dedupeKey" FROM carton_receipts WHERE id = ${receiptId} FOR UPDATE`)
     const c = r.rows[0]
     if (!c || c.status !== 'active') throw new Error('Receipt not found or already undone.')
+    // Fixes from Relaxo's box list of this carton are in stock: undo those first (Carton lists → Remove list).
+    if (await cartonHasListFixes(tx, receiptId, c.dedupeKey)) throw new Error('Stock fixes from Relaxo\'s box list of this carton are applied. Remove its list on Carton lists first, then undo the carton.')
     const moves = (await tx.execute<{ id: number; skuId: number; locationId: number; quantity: number }>(sql`
       SELECT m.id, m."skuId", m."locationId", m.quantity FROM stock_movements m
       WHERE m."sourceType" = 'carton_receipt' AND m."sourceId" = ${String(receiptId)} AND m."movementType" IN ('receipt', 'stocktake_carton')
