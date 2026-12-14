@@ -20,6 +20,7 @@ import { sql } from 'drizzle-orm'
 import { timingSafeEqual } from 'node:crypto'
 import type { DbOrTx, Tx } from '@/lib/db/types'
 import { SETTING_BILL_EMAIL_SENDER, senderFromSetting, sendMail } from '@/lib/bill-email'
+import { indianMobile } from './mobile'
 import { SETTING_MESSAGES, SETTING_WA_LINK, normalizeMessageSettings } from '@/lib/settings/messages'
 import { PHOTO_DUE_COLUMNS, cleanRequest, cleanRuns, normalizePhotoSettings, photoDue, type PhotoDue } from '@/lib/stock-photos/settings'
 
@@ -34,21 +35,8 @@ export function whatsappEnabled(): boolean {
   return Boolean(process.env.WHATSAPP_SENDER_TOKEN)
 }
 
-/**
- * An Indian mobile as 10 digits ('' = none). Takes the first mobile in the text, so
- * "+91 98250 12345 / 0261-2345678" gives 9825012345. Landlines are not on WhatsApp.
- */
-export function indianMobile(...phones: string[]): string {
-  for (const phone of phones) {
-    for (const part of String(phone ?? '').split(/[,/;|]|\s{2,}/)) {
-      let d = part.replace(/\D/g, '')
-      if (d.length === 12 && d.startsWith('91')) d = d.slice(2)
-      else if (d.length === 11 && d.startsWith('0')) d = d.slice(1)
-      if (/^[6-9]\d{9}$/.test(d)) return d
-    }
-  }
-  return ''
-}
+// indianMobile lives in ./mobile (pure, so the bill WhatsApp dialog checks a typed number the same way).
+export { indianMobile } from './mobile'
 
 /** The PC program's secret, checked in constant time. False when WhatsApp is off. */
 export function senderTokenOk(header: string | null): boolean {

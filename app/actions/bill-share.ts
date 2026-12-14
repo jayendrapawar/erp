@@ -10,6 +10,9 @@
 //   sendBillsByWhatsApp  queue them for the office PC's WhatsApp (lib/payments/whatsapp.ts), which
 //                        sends each bill's PDF by itself. Only when that sender is set up
 //                        (WHATSAPP_SENDER_TOKEN). 2 queries in parallel + 1 insert + 1 audit (+ wake email).
+//   Another number (owner, 15 Dec 2026): the biller may type a different mobile for one party's bills
+//   (wrong / missing number, or the shopkeeper asks for someone else). Used for this send only; the
+//   party's saved number is not changed. Kept in the audit row.
 
 import { after } from 'next/server'
 import { db } from '@/lib/db'
@@ -17,6 +20,7 @@ import { AuthError, requireAnyRole } from '@/lib/authz'
 import { audit } from '@/lib/audit'
 import { BillFileError, billCaption, billFileName, billPdfs, loadBillsForFile, loadFileSettings, mergePdfs } from '@/lib/billing/bill-files'
 import { queueBillWhatsApp, wakeWhatsAppSender, whatsappEnabled } from '@/lib/payments/whatsapp'
+import { indianMobile, otherMobileFor } from '@/lib/payments/mobile'
 
 /** Production builds hide a thrown error's text, so problems come back as { ok: false, error }. */
 type Result<T> = ({ ok: true } & T) | { ok: false; error: string }
@@ -63,11 +67,17 @@ export async function getBillFile(orderIds: number[]): Promise<Result<BillFile>>
   }
 }
 
-export async function sendBillsByWhatsApp(orderIds: number[]): Promise<Result<{ queued: string[]; waiting: string[]; noMobile: string[]; test: boolean }>> {
+export async function sendBillsByWhatsApp(orderIds: number[], otherMobile?: string | null): Promise<Result<{ queued: string[]; waiting: string[]; noMobile: string[]; test: boolean }>> {
   const u = await requireAnyRole('biller', 'admin', 'accountant')
   if (!whatsappEnabled()) return { ok: false, error: 'The office WhatsApp is not set up. Use "Share" instead.' }
+  const typed = String(otherMobile ?? '').trim()
+  const other = typed ? indianMobile(typed) : ''
+  if (typed && !other) return { ok: false, error: 'Enter a 10-digit mobile number (starting 6, 7, 8 or 9).' }
   try {
-    const [bills, { template, messages }] = await Promise.all([loadBillsForFile(db, orderIds), loadFileSettings(db)])
+    const [loaded, { template, messages }] = await Promise.all([loadBillsForFile(db, orderIds), loadFileSettings(db)])
+    const o = otherMobileFor(other, loaded.map((b) => b.partyKey))
+    if (!o.ok) return { ok: false, error: o.error }
+    const bills = o.mobile ? loaded.map((b) => ({ ...b, mobile: o.mobile! })) : loaded
     const test = !messages.whatsappToParties
     // Real parties need a mobile; while testing everything goes to the shop's own chat.
     const noMobile = test ? [] : bills.filter((b) => !b.mobile)
@@ -77,7 +87,7 @@ export async function sendBillsByWhatsApp(orderIds: number[]): Promise<Result<{ 
     if (r.queued.length) {
       await audit(db, {
         actor: { id: u.id, name: u.name }, action: 'bill.whatsapp_queued', entityType: 'order', entityId: r.queued.join(','),
-        after: { bills: no(r.queued), test },
+        after: { bills: no(r.queued), test, ...(other ? { otherMobile: other } : {}) },
       })
       after(() => wakeWhatsAppSender(db))
     }
