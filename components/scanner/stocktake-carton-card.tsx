@@ -8,6 +8,8 @@
 // (suggested from the code's last letter). Counting adds it to the master first (owner, 7 Dec 2026).
 // Everyone else (and a size not in the master): the carton is counted as waiting — its pairs go into
 // stock when an admin adds the article or size (owner, 9 Dec 2026; ask.waitFor says so).
+// Relaxo's box list of the carton uploaded (owner, 14 Dec 2026): its pairs per size are counted, no
+// assortment to choose; boxes of it already scanned or sold come off ("the carton adds N").
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { SEGMENTS, describeOnlyFor, formatSizes } from '@/lib/catalog/assortments'
@@ -42,8 +44,11 @@ export function StocktakeCartonCard({ ask, waiting, busy, error, onCount, onCanc
   const [name, setName] = useState('')
   const [artSegment, setArtSegment] = useState(na?.segment ?? '')
   const articleOk = !na || ((typeof pending === 'number' || (pending === 'other' && colour.trim().length > 0)) && (na.codeKnown || (name.trim().length > 0 && Boolean(artSegment))))
-  const ready = !busy && articleOk && (chosen != null || (choice === 'new' && typedOk))
-  const countPairs = chosen ? chosen.packing : total
+  const list = ask.relaxo?.usable ? ask.relaxo : null
+  const [useList, setUseList] = useState(list != null)
+  const fromList = useList && list != null
+  const ready = !busy && articleOk && (fromList || chosen != null || (choice === 'new' && typedOk))
+  const countPairs = fromList ? list.pairs - list.out : chosen ? chosen.packing : total
   // On a phone the card can open under the bottom menu bar: bring its Sealed / Open buttons into view.
   const actionsRef = useRef<HTMLDivElement>(null)
   useEffect(() => { actionsRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) }, [])
@@ -51,7 +56,8 @@ export function StocktakeCartonCard({ ask, waiting, busy, error, onCount, onCanc
   function count() {
     if (!ready) return
     const newArticle = na ? (typeof pending === 'number' ? { pendingId: pending } : { colour: colour.trim(), name: na.codeKnown ? null : name.trim(), segment: na.codeKnown ? null : artSegment }) : null
-    if (chosen) onCount({ assortmentId: chosen.id, addArticle: !chosen.covers, newArticle })
+    if (fromList) onCount({ fromList: true, newArticle })
+    else if (chosen) onCount({ assortmentId: chosen.id, addArticle: !chosen.covers, newArticle })
     else onCount({ newAssortment: { segment, sizes: ask.sizes.map((s) => ({ size: s, pairs: Number(pairs[s]) || 0 })).filter((s) => s.pairs > 0) }, newArticle })
   }
 
@@ -111,7 +117,23 @@ export function StocktakeCartonCard({ ask, waiting, busy, error, onCount, onCanc
         </div>
       )}
 
-      <div className="space-y-1.5">
+      {list && (
+        <div className={`space-y-1.5 rounded-lg border p-3 ${fromList ? 'border-green-600/60 bg-background' : 'border-border'}`}>
+          <p className="text-xs font-semibold text-green-700 dark:text-green-400">Relaxo&apos;s list of this carton</p>
+          <p className="font-mono text-sm font-semibold" data-no-translate>{formatSizes(list.sizes)}<span className="ml-1.5 font-sans">{`${list.pairs} pairs`}</span></p>
+          {list.out > 0 && (
+            <p className="text-xs text-amber-700 dark:text-amber-400">{`${list.out} of these pairs are already scanned or sold — the carton adds ${list.pairs - list.out}.`}</p>
+          )}
+          <button type="button" onClick={() => setUseList((v) => !v)} disabled={busy} className="text-xs font-medium underline underline-offset-2">
+            {fromList ? 'The carton does not match this list — count it another way' : 'Use Relaxo\'s list'}
+          </button>
+        </div>
+      )}
+      {ask.relaxo && !ask.relaxo.usable && ask.relaxo.note && (
+        <p className="rounded-lg border border-amber-500/60 bg-background p-3 text-xs text-amber-800 dark:text-amber-300">{ask.relaxo.note}</p>
+      )}
+
+      {!fromList && <div className="space-y-1.5">
         {!single && <p className="text-sm font-medium">{ask.options.length ? 'Pairs in each size — check against the carton' : 'Pairs in each size'}</p>}
         {ask.options.length > 0 && !single && !ask.proposal && <p className="text-xs text-amber-700 dark:text-amber-400">More than one assortment fits. Choose the one in this carton.</p>}
         {!single && options.map((o) => (
@@ -165,12 +187,12 @@ export function StocktakeCartonCard({ ask, waiting, busy, error, onCount, onCanc
             </p>
           </div>
         )}
-      </div>
+      </div>}
 
       {error && <p role="alert" className="rounded-lg bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950/30 dark:text-red-300">{error}</p>}
       <div ref={actionsRef} className="flex scroll-mb-[calc(5rem+env(safe-area-inset-bottom))] flex-col gap-2 sm:flex-row">
         <button data-primary onClick={count} disabled={!ready} className="flex-1 rounded-lg bg-foreground px-3 py-3 text-sm font-semibold text-background hover:opacity-90 disabled:opacity-50">
-          {busy ? 'Saving…' : countPairs > 0 ? `Sealed — count +${countPairs} pairs${ask.waitFor ? ' (waits for master)' : ''}` : 'Sealed — count it'}
+          {busy ? 'Saving…' : countPairs > 0 ? `Sealed — count +${countPairs} pairs${fromList ? ' (Relaxo list)' : ''}${ask.waitFor ? ' (waits for master)' : ''}` : 'Sealed — count it'}
         </button>
         <button type="button" onClick={onCancel} disabled={busy} className="flex-1 rounded-lg border border-border px-3 py-3 text-sm font-semibold hover:bg-muted disabled:opacity-50">
           Open — I&apos;ll scan its pairs

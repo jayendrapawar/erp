@@ -12,9 +12,8 @@
  * Rules
  *  - One active row per carton label (shared with receiving): a label counted at stocktake cannot
  *    be received on a bill, nor counted twice, and the other way round.
- *  - Boxes later scanned from the carton move carton → scanned (scan-service.ts), so the pairs are
- *    never counted twice. Only SEALED cartons may be counted (a box scanned before the carton label
- *    cannot be detected — the screen says so).
+ *  - Only SEALED cartons may be counted. A box is linked to its carton only through Relaxo's box list
+ *    (last rule below); without one, a box scan always adds a pair (owner, 9 Dec 2026).
  *  - Pairs per carton: when earlier invoices show one value for this article + size range, a typed
  *    carton must add up to it. Typed pairs are saved to Master → Assortments exactly as at receiving.
  *  - Article + colour not in the master (owner, 7 Dec 2026): people who may add articles
@@ -28,6 +27,10 @@
  *    (waiting-cartons.ts, called by resolvePendingScans). The label is held, so it can't be counted twice.
  *  - Undo = void + reversing movements (voidCartonReceipt), refused if its pairs were already
  *    scanned or sold out of carton stock.
+ *  - Relaxo box list (owner, 14 Dec 2026; carton-box-links.md): when Relaxo's list of this carton was
+ *    uploaded, the card shows its pairs per size and "Count from Relaxo's list" counts exactly those
+ *    (no assortment to choose). Boxes of it already scanned, sold or received on their own come off the
+ *    carton in the same transaction (settleFixes), so nothing is counted twice.
  */
 
 import { sql } from 'drizzle-orm'
@@ -47,6 +50,7 @@ import { addArticleFromCarton, CartonArticleError, segmentFromCode, type CartonA
 import { mainLocationId } from './ledger'
 import { sessionStamp } from './stocktake-sessions'
 import { CARTON_PAIRS, CARTON_WAITING } from './waiting-cartons'
+import { settleFixes } from './carton-list-settle'
 
 const NORM = (col: unknown) => sql`upper(regexp_replace(btrim(${col}), '\\s+', ' ', 'g'))`
 const J = (v: unknown) => JSON.stringify(v)
@@ -90,6 +94,12 @@ export interface StocktakeCartonAsk {
     pendingColours: Array<{ id: number; color: string }>
   } | null
   warnings: string[]
+  /**
+   * Relaxo's box list of this carton (Carton lists upload), or null when there is none.
+   * usable = every box is this article + colour and a size of the carton: then it can be counted from it.
+   * out = boxes already counted elsewhere (scanned, sold or received on their own): they come off.
+   */
+  relaxo: { sizes: AssortmentSize[]; pairs: number; out: number; usable: boolean; note: string | null } | null
 }
 
 export type StocktakeCheck =
@@ -99,7 +109,9 @@ export type StocktakeCheck =
 
 export type StocktakeCount =
   /** waiting = counted, but its pairs go into stock only when the article / size is in the master. */
-  | { status: 'counted'; receiptId: number; label: string; pairs: number; sizes: AssortmentSize[]; replay: boolean; articleAdded?: boolean; waiting?: boolean }
+  | { status: 'counted'; receiptId: number; label: string; pairs: number; sizes: AssortmentSize[]; replay: boolean; articleAdded?: boolean; waiting?: boolean
+      /** Pairs of it already counted elsewhere (Relaxo list): taken back off the carton. */
+      alreadyOut?: number }
   | { status: 'duplicate'; label: string; message: string }
   | { status: 'rejected'; message: string }
 
@@ -139,6 +151,7 @@ type Facts = {
   options: Array<StocktakeOption & { id: number; version: number }> | null
   lastUsedId: number | null
   pendingColours: Array<{ id: number; color: string }> | null
+  relaxo: { sizes: Array<{ size: string; pairs: number; out: number }> | null; other: number } | null
 }
 
 /** Everything the confirm card needs, in one statement. */
@@ -172,12 +185,40 @@ async function cartonFacts(db: DbOrTx, l: ReadLabel): Promise<Facts & { division
          FROM carton_assortments a WHERE a.active AND a.division = coalesce(art.division, ${fallback}) AND a.code = ${code}) AS options,
       ${lastUsedSql(sql`${l.art}::text`, sql`${l.from}::text`, sql`${l.to}::text`)} AS "lastUsedId",
       CASE WHEN NOT art.known THEN (SELECT json_agg(json_build_object('id', a.id, 'color', a.color) ORDER BY a.color) FROM articles a
-        WHERE ${NORM(sql`a."artCode"`)} = ${l.art} AND a.active AND btrim(a."colorCode") = '') END AS "pendingColours"
+        WHERE ${NORM(sql`a."artCode"`)} = ${l.art} AND a.active AND btrim(a."colorCode") = '') END AS "pendingColours",
+      CASE WHEN EXISTS (SELECT 1 FROM carton_boxes b WHERE b."cartonKey" = ${l.key}) THEN json_build_object(
+        'sizes', (SELECT json_agg(json_build_object('size', x.size, 'pairs', x.pairs, 'out', x.out)) FROM (
+          SELECT b."sizeLabel" AS size, count(*)::int AS pairs, count(*) FILTER (WHERE
+                   EXISTS (SELECT 1 FROM scan_events e WHERE e.purpose = 'stocktake' AND e."dedupeKey" = b."boxKey" AND e.status = 'active' AND e.resolution = 'resolved')
+                OR EXISTS (SELECT 1 FROM bill_scans s WHERE s."dedupeKey" = b."boxKey" AND s.status = 'active' AND s."postedAt" IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM carton_receipts r WHERE r."dedupeKey" = b."boxKey" AND r.status = 'active' AND r."postedAt" IS NOT NULL))::int AS out
+          FROM carton_boxes b WHERE b."cartonKey" = ${l.key} AND b."articleCode" = ${l.art} AND b."colourCode" = ${l.col}
+          GROUP BY b."sizeLabel") x),
+        'other', (SELECT count(*)::int FROM carton_boxes b WHERE b."cartonKey" = ${l.key} AND (b."articleCode" <> ${l.art} OR b."colourCode" <> ${l.col}))) END AS relaxo
     FROM art`)
   return r.rows[0]
 }
 
 const waitArticle = (l: ReadLabel) => `${l.art} ${l.col} is not in the article master yet. Count the sealed carton now: its pairs go into stock as soon as an admin adds this article (Master → Articles → Missing articles). Don't open it.`
+/** Relaxo's list of the carton, in the carton's size order; usable only if it fits the label. */
+function relaxoList(l: ReadLabel, f: Facts): StocktakeCartonAsk['relaxo'] {
+  if (!f.relaxo) return null
+  const rows = (f.relaxo.sizes ?? []).map((x) => ({ size: String(x.size), pairs: Number(x.pairs), out: Number(x.out) }))
+  const order = (s: string) => { const i = l.sizes.indexOf(s); return i < 0 ? 999 : i }
+  rows.sort((a, b) => order(a.size) - order(b.size))
+  const other = Number(f.relaxo.other ?? 0)
+  const outside = rows.filter((r) => !l.sizes.includes(r.size)).map((r) => r.size)
+  const note = other ? `Relaxo's list has ${other} box${other === 1 ? '' : 'es'} of another article or colour in this carton — count it the usual way and tell the office.`
+    : outside.length ? `Relaxo's list has size ${outside.join(', ')}, not in this carton's range — count it the usual way and tell the office.`
+    : !rows.length ? "Relaxo's list of this carton is empty." : null
+  return {
+    sizes: rows.map((r) => ({ size: r.size, pairs: r.pairs })),
+    pairs: rows.reduce((n, r) => n + r.pairs, 0),
+    out: rows.reduce((n, r) => n + r.out, 0),
+    usable: note == null, note,
+  }
+}
+
 const waitSizes = (l: ReadLabel, sizes: string[]) => `Size ${sizes.join(', ')} of ${l.art} ${l.col} is not in the article master yet. Count the sealed carton now: its pairs go into stock as soon as an admin adds the size.`
 
 /**
@@ -224,7 +265,7 @@ export async function checkStocktakeCarton(db: DbOrTx, raw: string, opts: { canA
   return {
     status: 'confirm', label: l.label, articleCode: l.art, colourCode: l.col, articleName: f.articleName, mrp: l.mrp,
     sizes: l.sizes, missingSizes, division: f.divisionUsed, articleSegment: seg ?? null, invoicePairs, options, proposal,
-    lastUsedId: proposal && proposal === lastUsed ? proposal.id : null, newArticle, waitFor, warnings,
+    lastUsedId: proposal && proposal === lastUsed ? proposal.id : null, newArticle, waitFor, warnings, relaxo: relaxoList(l, f),
   }
 }
 
@@ -241,7 +282,7 @@ export interface StocktakeCountInput {
 }
 
 /** The assortment answer, plus the article details when the article + colour is not in the master. */
-export type StocktakeAnswer = AssortmentAnswer & { newArticle?: CartonArticleInput | null }
+export type StocktakeAnswer = AssortmentAnswer & { newArticle?: CartonArticleInput | null; /** Count exactly Relaxo's box list. */ fromList?: boolean }
 
 /** Step 2: count the carton. One transaction; a retried clientEventId returns the first result. */
 export async function countStocktakeCarton(db: Db, actor: Actor, input: StocktakeCountInput): Promise<StocktakeCount> {
@@ -276,7 +317,11 @@ export async function countStocktakeCarton(db: Db, actor: Actor, input: Stocktak
       // What is inside: a fitting assortment, or the typed pairs per size.
       let sizes: AssortmentSize[]
       let assortmentId: number | null = null
-      if (a.assortmentId) {
+      if (a.fromList) {
+        const list = relaxoList(l, f)
+        if (!list?.usable) throw new CartonCountError(list?.note ?? "Relaxo's list of this carton was removed. Scan the carton again.")
+        sizes = list.sizes
+      } else if (a.assortmentId) {
         const opt = (f.options ?? []).find((o) => Number(o.id) === a.assortmentId)
         if (!opt) throw new CartonCountError('That assortment does not fit this carton (division and size range must match). Scan the carton again.')
         if (invoicePairs != null && Number(opt.packing) !== invoicePairs) throw new CartonCountError(`That assortment has ${opt.packing} pairs; earlier invoices show ${invoicePairs} pairs in this carton.`)
@@ -340,8 +385,12 @@ export async function countStocktakeCarton(db: Db, actor: Actor, input: Stocktak
         INSERT INTO stock_movements ("skuId", "locationId", provenance, quantity, "movementType", "sourceType", "sourceId", "idempotencyKey", "userId", reason)
         SELECT x.sku, ${loc}, 'carton', x.qty, 'stocktake_carton', 'carton_receipt', ${String(receiptId)}, 'carton_receipt:' || ${receiptId} || ':' || x.sku, ${actor.id}, 'carton counted at stocktake'
         FROM json_to_recordset(${J(moves)}::json) AS x(sku int, qty int)`)
-      await audit(tx, { actor, action: 'carton.stocktake_counted', entityType: 'carton_receipt', entityId: receiptId, after: { label: l.label, assortmentId, sizes, pairs, sessionId: stamp?.sessionId ?? null } })
-      return { status: 'counted', receiptId, label: l.label, pairs, sizes, replay: false, articleAdded } as const
+      // Counted from Relaxo's list: its boxes already counted elsewhere come off the carton now. Counted
+      // another way, nothing happens here: Carton lists shows any difference for an admin.
+      const settled = a.fromList ? await settleFixes(tx, actor, l.key, 'Relaxo carton list: carton counted') : null
+      const alreadyOut = settled ? -settled.pairs.carton : 0
+      await audit(tx, { actor, action: 'carton.stocktake_counted', entityType: 'carton_receipt', entityId: receiptId, after: { label: l.label, assortmentId, sizes, pairs, fromList: Boolean(a.fromList), alreadyOut, sessionId: stamp?.sessionId ?? null } })
+      return { status: 'counted', receiptId, label: l.label, pairs, sizes, replay: false, articleAdded, alreadyOut } as const
     })
   } catch (e) {
     if (e instanceof CartonCountError || e instanceof CartonArticleError) return { status: 'rejected', message: e.message }

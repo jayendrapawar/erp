@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
 import { createHarness, harnessEnabled, type Harness } from './_harness'
-import { countStocktakeCarton } from '../../lib/inventory/stocktake-carton'
-import { recordBoxScan } from '../../lib/inventory/scan-service'
+import { checkStocktakeCarton, countStocktakeCarton } from '../../lib/inventory/stocktake-carton'
+import { recordBoxScan, voidScanEvent } from '../../lib/inventory/scan-service'
 import { readCartonList } from '../../lib/inventory/carton-list-read'
 import { applyCartonFixes, cartonListCheck, cartonsForRelaxo, removeCartonList, saveCartonList } from '../../lib/inventory/carton-lists'
 import { voidCartonReceipt } from '../../lib/purchases/store'
@@ -14,6 +14,8 @@ import type { Actor } from '../../lib/db/types'
 const CARTON_A = 'PUG105GBRBR0607A339.500109202610101000000071'
 const CARTON_S = 'PUG105GBRBR0607A339.500109202610101000000072'
 const CARTON_X = 'PUG105GBRBR0607A339.500109202610101000000073'
+const CARTON_L = 'PUG105GBRBR0607A339.500109202610101000000074'
+const CARTON_U = 'PUG105GBRBR0607A339.500109202610101000000075'
 const box = (size: number, serial: number) => `A1PUG105G-BRBR${String(size).padStart(4, '0')}-0726R10MA0-339.50-1010-Z76BB-${1006100000 + serial}`
 const list = (rows: Array<[string, string]>) => readCartonList([{ name: 'Sheet1', rows: rows.map(([c, b]) => [[c], [b]]) }])
 
@@ -87,5 +89,47 @@ describe('carton lists from Relaxo (integration)', { skip: !harnessEnabled() && 
     assert.equal(clash.added, 0)
     assert.equal(clash.conflicts.length, 1)
     assert.match(clash.conflicts[0].message, /another carton/)
+  })
+
+  test('scanner: a carton counted from Relaxo\'s list; its boxes move out of carton stock when scanned', async () => {
+    const before6 = await bal('6', 'carton'), before7 = await bal('7', 'carton'), scanned6 = await bal('6', 'scanned'), scanned7 = await bal('7', 'scanned')
+    await saveCartonList(h.db, admin, 'l.xlsx', list([[CARTON_L, box(6, 21)], [CARTON_L, box(7, 22)], [CARTON_L, box(7, 23)], [CARTON_U, box(6, 31)]]))
+    // Box 6/21 scanned loose before anyone counted its carton.
+    assert.equal((await recordBoxScan(h.db, admin, { clientEventId: randomUUID(), rawInput: box(6, 21) })).status, 'saved')
+
+    const ask = await checkStocktakeCarton(h.db, CARTON_L)
+    assert.equal(ask.status, 'confirm')
+    if (ask.status !== 'confirm') return
+    assert.deepEqual(ask.relaxo, { sizes: [{ size: '6', pairs: 1 }, { size: '7', pairs: 2 }], pairs: 3, out: 1, usable: true, note: null })
+
+    const c = await countStocktakeCarton(h.db, admin, { rawInput: CARTON_L, clientEventId: randomUUID(), flag: null, answer: { fromList: true } })
+    assert.ok(c.status === 'counted' && c.pairs === 3 && c.alreadyOut === 1)
+    assert.deepEqual([await bal('6', 'carton') - before6, await bal('7', 'carton') - before7], [0, 2], 'the loose box is not counted again')
+
+    // A box of it scanned now: moved carton → scanned, total unchanged.
+    const s = await recordBoxScan(h.db, admin, { clientEventId: randomUUID(), rawInput: box(7, 22) })
+    assert.ok(s.status === 'saved' && s.fromCarton === true)
+    assert.deepEqual([await bal('7', 'carton') - before7, await bal('7', 'scanned') - scanned7], [1, 1])
+    // Undone: back into the carton.
+    assert.equal((await voidScanEvent(h.db, admin, { eventId: s.status === 'saved' ? s.event.id : 0, reason: 'test', canVoidAny: true })).ok, true)
+    assert.deepEqual([await bal('7', 'carton') - before7, await bal('7', 'scanned') - scanned7], [2, 0])
+
+    // A box of a carton nobody counted is just a loose pair.
+    const u = await recordBoxScan(h.db, admin, { clientEventId: randomUUID(), rawInput: box(6, 31) })
+    assert.ok(u.status === 'saved' && !u.fromCarton)
+    assert.equal(await bal('6', 'scanned') - scanned6, 2)
+    assert.equal((await cartonListCheck(h.db)).cartons.find((x) => x.raw === CARTON_L)?.pending.carton, 0)
+  })
+
+  test('scanner: a box scan settles only its own box; other fixes of the carton wait for Apply', async () => {
+    const CARTON_P = 'PUG105GBRBR0607A339.500109202610101000000076'
+    await count(CARTON_P, [{ size: '6', pairs: 1 }, { size: '7', pairs: 1 }])
+    await saveCartonList(h.db, admin, 'p.xlsx', list([[CARTON_P, box(6, 41)], [CARTON_P, box(7, 42)]]))
+    await h.db.execute(sql`INSERT INTO bill_scans ("clientEventId", "rawInput", "dedupeKey", "articleCode", "colourCode", "sizeLabel", "stockSource", status, "postedAt")
+      VALUES (${randomUUID()}, ${box(7, 42)}, ${`box:${box(7, 42)}`}, 'PUG105G', 'BRBR', '7', 'unscanned_dispatch', 'active', now())`)
+    const s = await recordBoxScan(h.db, admin, { clientEventId: randomUUID(), rawInput: box(6, 41) })
+    assert.ok(s.status === 'saved' && s.fromCarton === true)
+    const c = (await cartonListCheck(h.db)).cartons.find((x) => x.raw === CARTON_P)!
+    assert.deepEqual(c.pending, { carton: -1, scanned: 0, unscanned: 0 }, 'the sold box still waits for an admin')
   })
 })

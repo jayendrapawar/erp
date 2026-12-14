@@ -10,16 +10,13 @@
 
 import ExcelJS from 'exceljs'
 import { sql } from 'drizzle-orm'
-import type { Actor, Db, DbOrTx, Tx } from '@/lib/db/types'
+import type { Actor, Db, DbOrTx } from '@/lib/db/types'
 import { audit } from '@/lib/audit'
 import { mainLocationId } from './ledger'
 import type { ListLink, ListReadResult, ListSheet } from './carton-list-read'
-import {
-  guardNegative, planCartonFixes,
-  type BoxState, type PlanBox, type PlanCarton, type PlannedMove, type Prov, type SoldFrom, type Vec,
-} from './carton-fix-plan'
+import { guardNegative, planCartonFixes, type BoxState, type PlannedMove, type Vec } from './carton-fix-plan'
+import { balancesAndSizes, loadAll, lockSkus, postMoves, settleFixes, skusOf, type Loaded } from './carton-list-settle'
 
-const NORM = (col: unknown) => sql`upper(regexp_replace(btrim(${col}), '\\s+', ' ', 'g'))`
 const J = (v: unknown) => JSON.stringify(v)
 /** One Apply / Remove at a time (stock per size is locked with 7301, as billing and corrections do). */
 const LIST_LOCK = 7302
@@ -123,132 +120,6 @@ export async function saveCartonList(db: Db, actor: Actor, fileName: string, rea
   })
 }
 
-// ── Loading what the plan needs ─────────────────────────────────────────────────
-
-interface CartonInfo {
-  receiptId: number
-  cartonKey: string
-  raw: string
-  articleCode: string
-  colourCode: string
-  sizeFrom: string
-  sizeTo: string
-  how: 'stocktake' | 'receive'
-  at: string
-  by: string
-  articleName: string | null
-}
-
-interface Loaded {
-  boxes: PlanBox[]
-  boxInfo: Map<number, { articleCode: string; colourCode: string }>
-  cartons: PlanCarton[]
-  cartonInfo: Map<string, CartonInfo>
-  cartonRaw: Map<string, string>
-}
-
-/** `parallel`: only with the pool (one connection runs one query at a time inside a transaction). */
-async function loadAll(db: DbOrTx, only: string | null = null, parallel = false): Promise<Loaded> {
-  const filterBox = only ? sql`WHERE b."cartonKey" = ${only}` : sql``
-  const filterCarton = only ? sql`c."dedupeKey" = ${only}` : sql`c."dedupeKey" IN (SELECT DISTINCT "cartonKey" FROM carton_boxes)`
-  const boxesQuery = () =>
-    db.execute<{
-      id: number; cartonKey: string; cartonRaw: string; boxRaw: string; articleCode: string; colourCode: string; sizeLabel: string
-      fixCarton: number; fixScanned: number; fixUnscanned: number; fixSeq: number
-      sku: number | null; scanned: boolean; received: boolean; sold: string | null; onDraft: boolean
-    }>(sql`
-      SELECT b.id, b."cartonKey", b."cartonRaw", b."boxRaw", b."articleCode", b."colourCode", b."sizeLabel",
-             b."fixCarton", b."fixScanned", b."fixUnscanned", b."fixSeq",
-             k.id AS sku,
-             EXISTS (SELECT 1 FROM scan_events e WHERE e.purpose = 'stocktake' AND e."dedupeKey" = b."boxKey" AND e.status = 'active' AND e.resolution = 'resolved') AS scanned,
-             EXISTS (SELECT 1 FROM carton_receipts r WHERE r."dedupeKey" = b."boxKey" AND r.status = 'active' AND r."postedAt" IS NOT NULL) AS received,
-             (SELECT s."stockSource" FROM bill_scans s WHERE s."dedupeKey" = b."boxKey" AND s.status = 'active' AND s."postedAt" IS NOT NULL LIMIT 1) AS sold,
-             EXISTS (SELECT 1 FROM bill_scans s WHERE s."dedupeKey" = b."boxKey" AND s.status = 'active' AND s."postedAt" IS NULL) AS "onDraft"
-      FROM carton_boxes b
-      LEFT JOIN LATERAL (
-        SELECT s.id FROM articles a JOIN article_sizes s ON s."articleId" = a.id AND s."sizeLabel" = b."sizeLabel" AND s.active
-        WHERE ${NORM(sql`a."artCode"`)} = b."articleCode" AND ${NORM(sql`a."colorCode"`)} = b."colourCode" AND a.active
-        ORDER BY s.id LIMIT 1) k ON TRUE
-      ${filterBox}
-      ORDER BY b."cartonKey", b.id`)
-  const cartonsQuery = () =>
-    db.execute<{
-      id: number; cartonKey: string; raw: string; articleCode: string; colourCode: string; sizeFrom: string; sizeTo: string
-      match: string; at: string; by: string; posted: boolean; articleName: string | null
-      counted: Record<string, number>; sizeFixed: Record<string, { qty: number; n: number }>
-    }>(sql`
-      SELECT c.id, c."dedupeKey" AS "cartonKey", c."rawInput" AS raw, c."articleCode", c."colourCode", c."sizeFrom", c."sizeTo",
-             c.match, c."createdAt" AS at, c."userName" AS by, c."postedAt" IS NOT NULL AS posted,
-             (SELECT a."artName" FROM articles a WHERE ${NORM(sql`a."artCode"`)} = c."articleCode" AND a.active ORDER BY a.id LIMIT 1) AS "articleName",
-             coalesce((SELECT json_object_agg(x.sku, x.q) FROM (
-               SELECT m."skuId" AS sku, sum(m.quantity)::int AS q FROM stock_movements m
-               WHERE m."sourceType" = 'carton_receipt' AND m."sourceId" = c.id::text AND m."movementType" IN ('receipt', 'stocktake_carton')
-               GROUP BY 1) x), '{}'::json) AS counted,
-             coalesce((SELECT json_object_agg(x.sku, json_build_object('qty', x.q, 'n', x.n)) FROM (
-               SELECT m."skuId" AS sku, sum(m.quantity)::int AS q, count(*)::int AS n FROM stock_movements m
-               WHERE m."sourceType" = 'carton_list' AND m."sourceId" = c.id::text
-               GROUP BY 1) x), '{}'::json) AS "sizeFixed"
-      FROM carton_receipts c
-      WHERE c.status = 'active' AND ${filterCarton}`)
-  const [bx, ct] = parallel ? await Promise.all([boxesQuery(), cartonsQuery()]) : [await boxesQuery(), await cartonsQuery()]
-
-  const cartonRaw = new Map<string, string>()
-  const boxInfo = new Map<number, { articleCode: string; colourCode: string }>()
-  const boxes: PlanBox[] = bx.rows.map((r) => {
-    cartonRaw.set(r.cartonKey, r.cartonRaw)
-    boxInfo.set(Number(r.id), { articleCode: r.articleCode, colourCode: r.colourCode })
-    return {
-      id: Number(r.id), cartonKey: r.cartonKey, boxRaw: r.boxRaw, sizeLabel: r.sizeLabel,
-      sku: r.sku == null ? null : Number(r.sku),
-      scanned: Boolean(r.scanned), received: Boolean(r.received),
-      sold: (r.sold as SoldFrom | null) ?? null, onDraft: Boolean(r.onDraft),
-      applied: { carton: Number(r.fixCarton), scanned: Number(r.fixScanned), unscanned: Number(r.fixUnscanned) },
-      seq: Number(r.fixSeq),
-    }
-  })
-  const cartonInfo = new Map<string, CartonInfo>()
-  const cartons: PlanCarton[] = ct.rows.map((r) => {
-    cartonInfo.set(r.cartonKey, {
-      receiptId: Number(r.id), cartonKey: r.cartonKey, raw: r.raw, articleCode: r.articleCode, colourCode: r.colourCode,
-      sizeFrom: r.sizeFrom, sizeTo: r.sizeTo, how: r.match === 'stocktake' ? 'stocktake' : 'receive',
-      at: new Date(r.at).toISOString(), by: r.by, articleName: r.articleName,
-    })
-    const counted: Record<number, number> = {}
-    for (const [k, q] of Object.entries(r.counted ?? {})) counted[Number(k)] = Number(q)
-    const sizeFixed: Record<number, { qty: number; n: number }> = {}
-    for (const [k, v] of Object.entries(r.sizeFixed ?? {})) sizeFixed[Number(k)] = { qty: Number(v.qty), n: Number(v.n) }
-    return { cartonKey: r.cartonKey, receiptId: Number(r.id), posted: Boolean(r.posted), counted, sizeFixed }
-  })
-  return { boxes, boxInfo, cartons, cartonInfo, cartonRaw }
-}
-
-function skusOf(l: Loaded): number[] {
-  const s = new Set<number>()
-  for (const b of l.boxes) if (b.sku != null) s.add(b.sku)
-  for (const c of l.cartons) for (const k of [...Object.keys(c.counted), ...Object.keys(c.sizeFixed)]) s.add(Number(k))
-  return [...s].sort((a, b) => a - b)
-}
-
-async function balancesAndSizes(db: DbOrTx, skus: number[], loc: number): Promise<{ bal: (sku: number, p: Prov) => number; sizeOf: Map<number, string> }> {
-  const m = new Map<string, number>()
-  const sizeOf = new Map<number, string>()
-  if (skus.length) {
-    const r = await db.execute<{ sku: number; sizeLabel: string; carton: number; scanned: number; unscanned: number }>(sql`
-      SELECT s.id AS sku, s."sizeLabel",
-             coalesce(sum(b.quantity) FILTER (WHERE b.provenance = 'carton'), 0)::int AS carton,
-             coalesce(sum(b.quantity) FILTER (WHERE b.provenance = 'scanned'), 0)::int AS scanned,
-             coalesce(sum(b.quantity) FILTER (WHERE b.provenance = 'unscanned'), 0)::int AS unscanned
-      FROM article_sizes s LEFT JOIN stock_balances b ON b."skuId" = s.id AND b."locationId" = ${loc}
-      WHERE s.id IN (SELECT json_array_elements_text(${J(skus)}::json)::int)
-      GROUP BY s.id, s."sizeLabel"`)
-    for (const x of r.rows) {
-      sizeOf.set(Number(x.sku), x.sizeLabel)
-      for (const p of ['carton', 'scanned', 'unscanned'] as const) m.set(`${x.sku}:${p}`, Number(x[p]))
-    }
-  }
-  return { bal: (sku, p) => m.get(`${sku}:${p}`) ?? 0, sizeOf }
-}
-
 // ── The check (what the screen shows) ───────────────────────────────────────────
 
 export interface CheckBox { raw: string; size: string; state: BoxState; pending: Vec }
@@ -342,46 +213,12 @@ export async function cartonListCheck(db: Db): Promise<CartonListCheck> {
 
 export interface ApplyResult { movements: number; pairs: Vec; boxes: number; heldSkus: number }
 
-async function lockSkus(tx: Tx, skus: number[]) {
-  if (skus.length) await tx.execute(sql`SELECT pg_advisory_xact_lock(7301, x::int) FROM json_array_elements_text(${J(skus)}::json) x ORDER BY x::int`)
-}
-
-async function postMoves(tx: Tx, actor: Actor, loc: number, moves: PlannedMove[], reason: string) {
-  if (!moves.length) return
-  await tx.execute(sql`
-    INSERT INTO stock_movements ("skuId", "locationId", provenance, quantity, "movementType", "sourceType", "sourceId", "idempotencyKey", "userId", reason)
-    SELECT x.sku, ${loc}, x.provenance, x.qty, 'adjustment', x."sourceType", x."sourceId"::text, x.key, ${actor.id}, ${reason}
-    FROM json_to_recordset(${J(moves)}::json) AS x(sku int, provenance text, qty int, "sourceType" text, "sourceId" bigint, key text)
-    ON CONFLICT ("idempotencyKey") DO NOTHING`)
-}
-
 export async function applyCartonFixes(db: Db, actor: Actor): Promise<ApplyResult> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(${LIST_LOCK})`)
-    const loc = await mainLocationId(tx)
-    // Lock every size involved, then read again: a bill or carton count that finished meanwhile is seen.
-    await lockSkus(tx, skusOf(await loadAll(tx)))
-    const l = await loadAll(tx)
-    const plan = planCartonFixes(l.cartons, l.boxes)
-    const { bal } = await balancesAndSizes(tx, skusOf(l), loc)
-    const { ok, heldSkus } = guardNegative(plan.moves, bal)
-    // Only boxes whose every move is posted get their new "applied" vector.
-    const heldBox = new Set(plan.moves.filter((m) => m.boxId != null && heldSkus.has(m.sku)).map((m) => m.boxId!))
-    const nextOf = new Map(plan.cartons.flatMap((c) => c.boxes).map((b) => [b.id, b.next]))
-    const boxIds = [...new Set(ok.filter((m) => m.boxId != null).map((m) => m.boxId!))].filter((id) => !heldBox.has(id))
-    await postMoves(tx, actor, loc, ok.filter((m) => m.boxId == null || !heldBox.has(m.boxId)), 'Relaxo carton list')
-    if (boxIds.length) {
-      await tx.execute(sql`
-        UPDATE carton_boxes b SET "fixCarton" = x.carton, "fixScanned" = x.scanned, "fixUnscanned" = x.unscanned,
-               "fixSeq" = b."fixSeq" + 1, "fixedAt" = now(), "fixedBy" = ${actor.id}
-        FROM json_to_recordset(${J(boxIds.map((id) => ({ id, ...nextOf.get(id)! })))}::json) AS x(id bigint, carton int, scanned int, unscanned int)
-        WHERE b.id = x.id`)
-    }
-    const posted = ok.filter((m) => m.boxId == null || !heldBox.has(m.boxId))
-    const pairs: Vec = { carton: 0, scanned: 0, unscanned: 0 }
-    for (const m of posted) add(pairs, { [m.provenance]: m.qty })
-    const res: ApplyResult = { movements: posted.length, pairs, boxes: boxIds.length, heldSkus: heldSkus.size }
-    if (posted.length) await audit(tx, { actor, action: 'carton_list.applied', entityType: 'carton_box', entityId: 'all', after: res })
+    const r = await settleFixes(tx, actor, null, 'Relaxo carton list')
+    const res: ApplyResult = { movements: r.movements, pairs: r.pairs, boxes: r.boxes, heldSkus: r.heldSkus }
+    if (r.movements) await audit(tx, { actor, action: 'carton_list.applied', entityType: 'carton_box', entityId: 'all', after: res })
     return res
   })
 }
