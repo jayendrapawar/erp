@@ -39,7 +39,7 @@ test('what an admin types is checked', () => {
 })
 
 test('the PC status: known states only; a QR only while linking; phone as digits', () => {
-  assert.deepEqual(cleanStatus({ state: 'connected', phone: '+91 96625 81704', qr: 'x' }), { state: 'connected', phone: '919662581704', qr: '', linkRequestedAt: '' })
+  assert.deepEqual(cleanStatus({ state: 'connected', phone: '+91 96625 81704', qr: 'x' }), { state: 'connected', phone: '919662581704', qr: '', linkRequestedAt: '', groups: [] })
   assert.equal(cleanStatus({ state: 'linking', qr: '2@abc' }).qr, '2@abc')
   assert.throws(() => cleanStatus({ state: 'whatever' }), /Unknown state/)
   assert.throws(() => cleanStatus(null), /Unknown state/)

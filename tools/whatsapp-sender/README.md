@@ -9,6 +9,18 @@ It also sends **bills** (from 14 Dec 2026). In Biller → Receipts, tick the bil
 text. This button only appears once this program is set up for the live app. The database needs
 migration 0041 first. Copy the new `sender.mjs` to this PC, then restart the program.
 
+It also posts **stock photos** to the retailers' WhatsApp groups (from 15 Dec 2026). An admin sets
+this up in the app under **Inventory → Stock photos → Office PC → WhatsApp groups**:
+
+- which groups get the photos;
+- the full list every few days;
+- new arrivals and items back in stock in between;
+- the most photos a day.
+
+Each photo gets a strip with the article, colour, MRP, sizes in stock and sizes arriving. This
+program draws the strip itself. After copying the new `sender.mjs` to this PC, run
+`npm install` once (it adds `sharp`, which draws the photos), then restart the program.
+
 The app only puts the messages in a queue. This program picks them up and sends them. It must be
 running on this PC for receipts to go out. While it's off, asleep or without internet, receipts
 wait in the queue and go out once it's back. Messages older than 30 days are not sent.
@@ -31,6 +43,15 @@ Everything you might change is in the app, under **Master → Settings**:
   time), up to the daily limit (default 300). Receipts saved outside those hours go out when
   sending hours begin.
 - **No repeats:** `sent.json` records every message already sent.
+- **Stock photos:** they go out beside the receipts, so receipts never wait behind photos.
+  - **When it looks:** when the program starts, when sending hours begin, at 15:00, and on each
+    wake email.
+  - **Pace:** one photo every 4–8 seconds per group, inside the sending hours, up to the photos-a-day
+    limit (set in the app; each group counts).
+  - **Carrying on:** if the limit, the end of the day or a WhatsApp problem stops a list part-way, it
+    continues at the next look. `state.json` remembers each photo and group already done.
+  - **Groups:** the shop number must be a member of the groups. If it can't post in a group, that
+    group is skipped and the log says why.
 - **Status in the app:**
   - Payments → Collections shows *WhatsApp: Sent / Waiting for the office PC / Not sent*. When
     a message is *Not sent*, the office can press **Resend WhatsApp**.
@@ -77,9 +98,13 @@ WhatsApp logs the PC out (it was removed from Linked devices, or the phone was o
   - `state.json`: settings from the app, including the Gmail password.
   - `auth/`: the WhatsApp login.
   - `sent.json`: what has already been sent.
+  - `state.json` also holds the stock-photo list in progress and today's photo count.
 
 ## Risk
 
 This is not WhatsApp's official business API. WhatsApp can ban a number it thinks is sending
 spam. To keep the risk low, the sender sends only receipts to parties in the master list, spaces
-the messages out, sends only during the day, and never sends promotions.
+the messages out, sends only during the day, and never sends promotions to people who did not ask
+for them. Stock photos go only to the shop's own retailer groups, a few seconds apart, and within the
+daily limit. Keep that limit modest (the default is 800), and send new arrivals in between rather
+than the full list every day.

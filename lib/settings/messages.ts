@@ -12,6 +12,7 @@
 import { sql } from 'drizzle-orm'
 import type { Actor, Db, DbOrTx } from '@/lib/db/types'
 import { audit } from '@/lib/audit'
+import { cleanGroups, type WaGroup } from '@/lib/stock-photos/model'
 
 export const SETTING_MESSAGES = 'messages.settings'
 export const SETTING_WA_STATUS = 'whatsapp.status'
@@ -81,19 +82,23 @@ export interface WhatsAppStatus {
   at: string
   /** The link request this answers (ISO; '' = none). */
   linkRequestedAt: string
+  /** WhatsApp groups the linked number is in (for the stock photos; lib/stock-photos). */
+  groups?: WaGroup[]
 }
 
 const STATES: WhatsAppState[] = ['connected', 'linking', 'logged_out', 'link_expired']
 
 /** What the PC reports, checked. Throws on nonsense. */
-export function cleanStatus(raw: unknown): Omit<WhatsAppStatus, 'at'> {
+export function cleanStatus(raw: unknown): Omit<WhatsAppStatus, 'at'> & { groups: WaGroup[] } {
   const x = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const state = x.state as WhatsAppState
   if (!STATES.includes(state)) throw new Error('Unknown state.')
   const phone = String(x.phone ?? '').replace(/\D/g, '').slice(0, 15)
   const qr = state === 'linking' ? String(x.qr ?? '').slice(0, 1000) : ''
   const linkRequestedAt = String(x.linkRequestedAt ?? '').slice(0, 40)
-  return { state, phone, qr, linkRequestedAt }
+  // Groups only while connected (an older PC program sends none: the list stays empty).
+  const groups = state === 'connected' ? cleanGroups(x.groups) : []
+  return { state, phone, qr, linkRequestedAt, groups }
 }
 
 /** The PC's report. 1 statement. Not audited: it is the machine's state, not a person's change. */
@@ -102,7 +107,7 @@ export async function saveStatus(db: DbOrTx, raw: unknown): Promise<void> {
   await db.execute(sql`
     INSERT INTO app_settings (key, value, "updatedBy", "updatedByName", "updatedAt")
     VALUES (${SETTING_WA_STATUS}, jsonb_build_object('state', ${s.state}::text, 'phone', ${s.phone}::text, 'qr', ${s.qr}::text,
-            'linkRequestedAt', ${s.linkRequestedAt}::text, 'at', now()), NULL, 'Office PC', now())
+            'linkRequestedAt', ${s.linkRequestedAt}::text, 'groups', ${JSON.stringify(s.groups)}::jsonb, 'at', now()), NULL, 'Office PC', now())
     ON CONFLICT (key) DO UPDATE SET value = excluded.value, "updatedBy" = NULL, "updatedByName" = 'Office PC', "updatedAt" = now()`)
 }
 

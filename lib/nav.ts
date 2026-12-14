@@ -89,6 +89,8 @@ export function sidebarSections(roles: readonly Role[]): SideSection[] {
       ...(can('inventory.view.all') ? [{ href: '/inventory', label: 'Inventory', icon: 'inventory' as NavIcon, children: [
         { href: '/inventory#overview', label: 'Overview' }, { href: '/inventory#stock', label: 'Stock' },
         { href: '/inventory#movements', label: 'Movements' }, { href: '/inventory#dispatch', label: 'Unscanned dispatch' },
+        // WhatsApp stock photos (owner, 15 Dec 2026): its own page, not a hash tab.
+        ...(can('stockphotos.share') ? [{ href: '/inventory/photos', label: 'Stock photos' }] : []),
       ] }] : []),
       // Stocktake (the godown count, /scanner) sits with Inventory (owner 23 Nov 2026; renamed from
       // "Scanner" 6 Dec 2026). A top-level link, not an Inventory sub-item: sub-items are hash tabs of

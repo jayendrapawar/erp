@@ -19,6 +19,14 @@
 //   Gently:        one message every 20–40 s, only in sending hours (India time), at most the daily
 //                  limit — WhatsApp bans numbers that behave like bulk senders.
 //   Never twice:   sent.json remembers what went out, in case the app could not be told.
+//   Stock photos:  the outbox also says when photos are due for the retailers' WhatsApp groups
+//                  (lib/stock-photos; Inventory → Stock photos): GET /api/whatsapp/stock-photos?id=
+//                  gives the list, each photo gets its strip drawn here (sharp), goes to every chosen
+//                  group 4–8 s apart within the photos-a-day limit, and POST /api/whatsapp/stock-photos
+//                  says it is done. Runs beside the receipts (they never wait behind photos). Besides
+//                  the start of sending hours it looks once more at 15:00 for new arrivals.
+//   Groups:        the groups this number is in go to the app with the "connected" status, so an admin
+//                  can choose them.
 //
 // Setup and everyday use: README.md in this folder.
 
@@ -29,6 +37,7 @@ import makeWASocket, { Browsers, DisconnectReason, fetchLatestBaileysVersion, ji
 import { ImapFlow } from 'imapflow'
 import pino from 'pino'
 import QRCode from 'qrcode'
+import sharp from 'sharp'
 import qrTerminal from 'qrcode-terminal'
 
 const DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -71,6 +80,9 @@ const state = {
   linkHandledAt: '',
   /** When a QR was last scanned here (ISO): a Link again asked before that is already done. */
   linkedAt: '',
+  /** Stock photos: the run in progress ({ id, done: ['<key>@<group>'] }) and photos sent today. */
+  photoRun: null,
+  photoDay: { day: '', count: 0 },
 }
 try { Object.assign(state, JSON.parse(fs.readFileSync(stateFile, 'utf8'))) } catch { /* first run */ }
 // For a test run, SEND_FROM / SEND_TO in the environment win over what the app said.
@@ -96,10 +108,10 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK']) process.on(sig, () => { log
 const ist = (ms = Date.now()) => new Date(ms + 5.5 * 3600_000) // read with getUTC*
 const istDay = () => ist().toISOString().slice(0, 10)
 const inHours = () => { const h = ist().getUTCHours(); return h >= hours().sendFrom && h < hours().sendTo }
-/** Milliseconds until the next start of sending hours, India time. */
-function msUntilOpen() {
+/** Milliseconds until the next hh:00 India time (default: the start of sending hours). */
+function msUntilOpen(hour = hours().sendFrom) {
   const now = ist()
-  const open = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hours().sendFrom, 0, 30))
+  const open = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hour, 0, 30))
   if (open <= now) open.setUTCDate(open.getUTCDate() + 1)
   return open - now
 }
@@ -156,6 +168,16 @@ async function postStatus(s) {
 let sock = null
 let connected = false
 let ownJid = ''
+/** The WhatsApp groups this number is in ([{ id, name }]), sent to the app with "connected". */
+let myGroups = []
+const connectedStatus = () => ({ state: 'connected', phone: ownJid.split('@')[0], groups: myGroups })
+async function loadGroups(s) {
+  try {
+    const all = await s.groupFetchAllParticipating()
+    myGroups = Object.values(all ?? {}).map((g) => ({ id: g.id, name: g.subject || g.id }))
+      .sort((a, b) => a.name.localeCompare(b.name)).slice(0, 300)
+  } catch (e) { log('Could not read the WhatsApp groups:', e.message) }
+}
 /** Linking: showing QRs until this time (0 = not linking). */
 let linkUntil = 0
 /** No socket on purpose (logged out / QR not scanned): wait for Link again. */
@@ -184,6 +206,10 @@ async function connectWhatsApp() {
   })
   sock = s
   s.ev.on('creds.update', saveCreds)
+  // Added to (or removed from) a group: the app's list of groups follows.
+  const groupsChanged = async () => { if (s !== sock || !connected) return; await loadGroups(s); await postStatus(connectedStatus()) }
+  s.ev.on('groups.upsert', () => { groupsChanged().catch(() => {}) })
+  s.ev.on('groups.update', () => { groupsChanged().catch(() => {}) })
   s.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (s !== sock) return // an old socket
     if (qr) {
@@ -200,7 +226,8 @@ async function connectWhatsApp() {
       ownJid = jidNormalizedUser(s.user?.id)
       try { fs.unlinkSync(file('qr.png')) } catch { /* none */ }
       log(`WhatsApp connected as +${ownJid.split('@')[0]}.`)
-      await postStatus({ state: 'connected', phone: ownJid.split('@')[0] })
+      await loadGroups(s)
+      await postStatus(connectedStatus())
       drain('WhatsApp connected')
     }
     if (connection === 'close') {
@@ -283,7 +310,7 @@ async function applyConfig(c) {
       // Asked before the last scan (e.g. pressed while this PC was off, then linked here): already done.
       state.linkHandledAt = c.linkRequestedAt
       saveState()
-      if (connected) await postStatus({ state: 'connected', phone: ownJid.split('@')[0] })
+      if (connected) await postStatus(connectedStatus())
     } else {
       await startLink(c.linkRequestedAt)
     }
@@ -305,6 +332,8 @@ async function loadGmail(why) {
 // ── sending ─────────────────────────────────────────────────────────────────────
 let draining = false
 let again = false
+/** The stock-photo run the last outbox call said is due (null = none). */
+let photosDue = null
 const pause = (ms) => new Promise((r) => setTimeout(r, ms))
 const gap = () => GAP_MIN + Math.random() * (GAP_MAX - GAP_MIN)
 
@@ -320,8 +349,9 @@ async function drain(why) {
   let lastBatch = ''
   try {
     for (;;) {
-      const { messages, config } = await app('GET', 'outbox')
-      if (!lastStatus && connected) await postStatus({ state: 'connected', phone: ownJid.split('@')[0] }) // an earlier report was lost
+      const { messages, config, stockPhotos } = await app('GET', 'outbox')
+      photosDue = stockPhotos ?? null
+      if (!lastStatus && connected) await postStatus(connectedStatus()) // an earlier report was lost
       await applyConfig(config)
       if (!connected) { if (messages.length) log(`(${why}) ${messages.length} waiting; WhatsApp is not connected.`); break }
       if (!inHours()) {
@@ -371,6 +401,10 @@ async function drain(why) {
   }
   if (count) log(`(${why}) ${count} sent.`)
   if (again) return drain('more arrived')
+  if (photosDue) {
+    if (once) await runPhotos(photosDue)
+    else runPhotos(photosDue).catch((e) => log('Stock photos:', e.message))
+  }
   if (once) { log('Done (--once).'); process.exit(0) }
 }
 
@@ -378,6 +412,114 @@ async function drain(why) {
 function scheduleMorning() {
   clearTimeout(morningTimer)
   morningTimer = setTimeout(() => { drain('start of sending hours'); scheduleMorning() }, msUntilOpen())
+}
+
+/** 15:00 every day: one more look, so new arrivals received in the day go out the same day. */
+const AFTERNOON = 15
+function scheduleAfternoon() {
+  setTimeout(() => { drain('afternoon check'); scheduleAfternoon() }, msUntilOpen(AFTERNOON))
+}
+
+// ── stock photos to the WhatsApp groups ───────────────────────────────────────────
+const PHOTO_GAP_MIN = 4_000
+const PHOTO_GAP_MAX = 8_000
+let photoRunning = false
+const photosToday = () => (state.photoDay?.day === istDay() ? state.photoDay.count : 0)
+function markPhoto(key) {
+  if (state.photoDay?.day !== istDay()) state.photoDay = { day: istDay(), count: 0 }
+  state.photoDay.count++
+  state.photoRun.done.push(key)
+  saveState()
+}
+
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+/** The photo with its strip, as the app laid it out (lib/stock-photos/model.ts cardLayout). */
+async function drawCard(item) {
+  const L = item.layout
+  const res = await fetch(item.photo, { signal: AbortSignal.timeout(30_000) })
+  if (!res.ok) { const e = new Error(`photo answered ${res.status}`); e.photoGone = true; throw e }
+  const photo = await sharp(Buffer.from(await res.arrayBuffer()))
+    .resize({ width: L.photo.w, height: L.photo.h, fit: 'contain', background: '#ffffff' })
+    .flatten({ background: '#ffffff' }).toBuffer()
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${L.width}" height="${L.height}">`
+    + L.boxes.map((b) => `<rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="${b.r}" fill="${esc(b.color)}"/>`).join('')
+    + L.texts.map((t) => `<text x="${t.x}" y="${t.y}" font-family="Segoe UI, Arial, sans-serif" font-size="${t.size}" font-weight="${t.bold ? 700 : 400}" fill="${esc(t.color)}" text-anchor="${t.anchor}">${esc(t.text)}</text>`).join('')
+    + '</svg>'
+  return sharp({ create: { width: L.width, height: L.height, channels: 3, background: '#ffffff' } })
+    .composite([{ input: photo, left: L.photo.x, top: L.photo.y }, { input: Buffer.from(svg), left: 0, top: 0 }])
+    .jpeg({ quality: 86 }).toBuffer()
+}
+
+/**
+ * Send the run that is due: every photo to every chosen group, gently, in sending hours, up to the
+ * photos-a-day limit. Stopped part-way (limit, evening, WhatsApp trouble) it carries on at the next
+ * look with the same run (state.json remembers each photo + group sent). Finished: tell the app.
+ */
+async function runPhotos(due) {
+  if (photoRunning || !connected || !inHours()) return
+  photoRunning = true
+  let count = 0
+  try {
+    const res = await fetch(`${appUrl}/api/whatsapp/stock-photos?id=${encodeURIComponent(due.id)}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) })
+    if (res.status === 410) return // already done, or the "Send now" was taken back
+    if (!res.ok) throw new Error(`App answered ${res.status} for the stock photos`)
+    const run = await res.json()
+    if (state.photoRun?.id !== run.id) { state.photoRun = { id: run.id, done: [] }; saveState() }
+    const done = new Set(state.photoRun.done)
+    const skipGroups = new Set()
+    const left = () => run.items.reduce((n, i) => n + run.groups.filter((g) => !skipGroups.has(g.id) && !done.has(`${i.key}@${g.id}`)).length, 0)
+    if (left()) log(`Stock photos (${run.kind}): ${run.items.length} photos to ${run.groups.map((g) => g.name).join(', ')}; ${left()} messages left.`)
+    let stopped = false
+    outer: for (const item of run.items) {
+      let card = null
+      for (const g of run.groups) {
+        const k = `${item.key}@${g.id}`
+        if (done.has(k) || skipGroups.has(g.id)) continue
+        if (!connected || !inHours()) { log('Stock photos: stopped (WhatsApp not connected or outside sending hours); carrying on at the next look.'); stopped = true; break outer }
+        if (photosToday() >= run.perDay) { log(`Stock photos: ${run.perDay} photos sent today (the limit); the rest go tomorrow.`); stopped = true; break outer }
+        try {
+          card ??= await drawCard(item)
+        } catch (e) {
+          log(`Stock photo ${item.key} left out: ${e.message}`)
+          for (const x of run.groups) { const kk = `${item.key}@${x.id}`; if (!done.has(kk)) { done.add(kk); state.photoRun.done.push(kk) } }
+          saveState()
+          break
+        }
+        if (count > 0) await pause(PHOTO_GAP_MIN + Math.random() * (PHOTO_GAP_MAX - PHOTO_GAP_MIN))
+        try {
+          await sock.sendMessage(g.id, { image: card, mimetype: 'image/jpeg' })
+        } catch (e) {
+          if (/not-authorized|forbidden|item-not-found|not.*participant/i.test(String(e.message))) {
+            log(`Stock photos: this number cannot post in the group "${g.name}" (${e.message}); skipping that group for this run.`)
+            skipGroups.add(g.id)
+            continue
+          }
+          log(`Stock photos: not sent (${e.message}); trying again at the next look.`)
+          stopped = true
+          break outer
+        }
+        done.add(k)
+        markPhoto(k)
+        count++
+      }
+    }
+    if (!stopped) {
+      const sent = run.items.map((i) => ({ key: i.key, sig: i.sig }))
+      await fetch(`${appUrl}/api/whatsapp/stock-photos`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: run.id, sent }),
+        signal: AbortSignal.timeout(60_000),
+      }).then((r) => { if (!r.ok) throw new Error(`App answered ${r.status}`) })
+      state.photoRun = null
+      saveState()
+      log(`Stock photos (${run.kind}) done: ${count} sent now${run.items.length === 0 ? ' (nothing new)' : ''}.`)
+    } else if (count) log(`Stock photos: ${count} sent so far.`)
+  } catch (e) {
+    log('Stock photos:', e.message)
+  } finally {
+    photoRunning = false
+  }
 }
 
 // ── Gmail: the wake email ───────────────────────────────────────────────────────
@@ -452,6 +594,7 @@ log(`Starting. App: ${appUrl}. Sending hours ${hours().sendFrom}:00–${hours().
 if (!once) {
   if (!state.gmail?.gmailAt) await loadGmail('first start')
   scheduleMorning()
+  scheduleAfternoon()
   watchGmail().catch((e) => log('Gmail:', e.message))
   lastHourly = Date.now() // the start already checks
 }

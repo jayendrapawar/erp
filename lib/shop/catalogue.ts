@@ -15,6 +15,7 @@ import { sql } from 'drizzle-orm'
 import { db } from '@/lib/db'
 import type { Db } from '@/lib/db/types'
 import { SHOP_CATALOGUE_TAG } from './cache'
+import { LATEST_MRP } from './latest-mrp'
 
 export interface ShopItem {
   id: number           // articles.id (one article code + colour)
@@ -37,18 +38,7 @@ export async function buildShopCatalogue(db: Db): Promise<ShopCatalogue> {
   const [items, sets, cartons] = await Promise.all([
     db.execute<{ id: number; name: string; code: string; color: string; colorCode: string; segment: string | null; division: string | null; mrp: string | null; photos: string[]; sizes: string[] | null }>(sql`
       SELECT a.id, a."artName" AS name, a."artCode" AS code, a.color, a."colorCode", a.segment, a.division,
-             COALESCE(
-               (SELECT x.mrp FROM (
-                  SELECT l.mrp, b."billDate" AS at, (l."colourCode" = upper(btrim(a."colorCode")))::int AS same
-                  FROM purchase_bill_lines l JOIN purchase_bills b ON b.id = l."billId"
-                  WHERE l."articleCode" = upper(btrim(a."artCode")) AND b.status <> 'cancelled' AND l.mrp > 0
-                  UNION ALL
-                  SELECT m.mrp, make_date(m."mfgYm" / 100, m."mfgYm" % 100, 1), 0
-                  FROM article_mrps m
-                  WHERE m."artCode" = upper(btrim(a."artCode")) AND m."mfgYm" % 100 BETWEEN 1 AND 12 AND m."mfgYm" / 100 BETWEEN 2000 AND 2100
-                ) x ORDER BY x.at DESC, x.same DESC, x.mrp DESC LIMIT 1),
-               (SELECT m.mrp FROM article_mrps m WHERE m."artCode" = upper(btrim(a."artCode"))
-                 ORDER BY m."lastSeenAt" DESC NULLS LAST, m.mrp DESC LIMIT 1)) AS mrp,
+             ${LATEST_MRP} AS mrp,
              (SELECT json_agg(p.url ORDER BY p."sortOrder", p.id) FROM article_photos p WHERE p."articleId" = a.id) AS photos,
              (SELECT json_agg(s."sizeLabel" ORDER BY s."sortOrder") FROM article_sizes s WHERE s."articleId" = a.id AND s.active) AS sizes
       FROM articles a

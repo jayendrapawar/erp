@@ -21,6 +21,7 @@ import { timingSafeEqual } from 'node:crypto'
 import type { DbOrTx, Tx } from '@/lib/db/types'
 import { SETTING_BILL_EMAIL_SENDER, senderFromSetting, sendMail } from '@/lib/bill-email'
 import { SETTING_MESSAGES, SETTING_WA_LINK, normalizeMessageSettings } from '@/lib/settings/messages'
+import { PHOTO_DUE_COLUMNS, cleanRequest, cleanRuns, normalizePhotoSettings, photoDue, type PhotoDue } from '@/lib/stock-photos/settings'
 
 /** Subject of the wake email the PC program waits for (it deletes it after reading). */
 export const WAKE_SUBJECT = 'Shayona WhatsApp sender: new messages'
@@ -124,16 +125,20 @@ export interface SenderConfig {
   gmailAt: string
 }
 
-/** What the PC program sends next, oldest first, with its settings. 1 query (receipt_messages_unsent_idx). */
-export async function whatsappOutbox(db: DbOrTx, limit = 20): Promise<{ messages: OutboxMessage[]; config: SenderConfig }> {
-  const r = (await db.execute<{ messages: Array<{ id: string; kind: string; toAddress: string; testInbox: boolean; body: string }> | null; settings: unknown; link: unknown; gmailAt: string | null }>(sql`
+/**
+ * What the PC program sends next, oldest first, with its settings, and the stock photos due for the
+ * WhatsApp groups (lib/stock-photos/settings.ts; null = none). 1 query (receipt_messages_unsent_idx).
+ */
+export async function whatsappOutbox(db: DbOrTx, limit = 20): Promise<{ messages: OutboxMessage[]; config: SenderConfig; stockPhotos: PhotoDue | null }> {
+  const r = (await db.execute<{ messages: Array<{ id: string; kind: string; toAddress: string; testInbox: boolean; body: string }> | null; settings: unknown; link: unknown; gmailAt: string | null; photoSettings: unknown; photoRuns: unknown; photoRequest: unknown }>(sql`
     SELECT (SELECT json_agg(m ORDER BY m.id) FROM (
               SELECT id, kind, "toAddress", "testInbox", body FROM receipt_messages
               WHERE channel = 'whatsapp' AND status = 'queued' AND "createdAt" > now() - make_interval(days => ${MAX_AGE_DAYS})
               ORDER BY id LIMIT ${Math.min(Math.max(1, limit), 50)}) m) AS messages,
            (SELECT value FROM app_settings WHERE key = ${SETTING_MESSAGES}) AS settings,
            (SELECT value FROM app_settings WHERE key = ${SETTING_WA_LINK}) AS link,
-           (SELECT "updatedAt" FROM app_settings WHERE key = ${SETTING_BILL_EMAIL_SENDER}) AS "gmailAt"`)).rows[0]
+           (SELECT "updatedAt" FROM app_settings WHERE key = ${SETTING_BILL_EMAIL_SENDER}) AS "gmailAt",
+           ${PHOTO_DUE_COLUMNS}`)).rows[0]
   const s = normalizeMessageSettings(r.settings)
   return {
     messages: (r.messages ?? []).map((m) => ({
@@ -146,6 +151,7 @@ export async function whatsappOutbox(db: DbOrTx, limit = 20): Promise<{ messages
       linkRequestedAt: String((r.link as { requestedAt?: string } | null)?.requestedAt ?? ''),
       gmailAt: r.gmailAt ? new Date(r.gmailAt).toISOString() : '',
     },
+    stockPhotos: photoDue(normalizePhotoSettings(r.photoSettings), cleanRuns(r.photoRuns), cleanRequest(r.photoRequest)),
   }
 }
 
