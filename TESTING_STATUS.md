@@ -161,4 +161,6 @@ Additional runtime checks:
 |---|---|---|---|---|---|---|
 | 15 Dec 2026 | Stage 1 (PERF-01, OPS-01, OPS-03, BIZ-01, OPS-02) | development f094597 | **PASS** | **PASS** 319/319 (+8 new) | **PASS** 218/218 in 44 suites (+5 new), 32 min | Salesman list refresh measured (see roadmap Stage 1 table); admin hub no console errors; release check, gzip backup, restore into scratch schema (63/63 tables), backup .cmd OK + FAILED markers |
 
+| 15 Dec 2026 | Stage 1 release to LIVE | main 7017c03 (= development ca89abd tree) | **PASS** (release worktree) | **PASS** 315/315 (committed tests only) | not re-run (same code as the 218/218 run; later commits docs + backup script) | `next build --webpack` PASS; LIVE migration check "All migrations applied" (exit 0); Vercel Production Ready; /, /sign-in, /shop/sign-in, /orders answer 200. Signed-in pages NOT checked (Google sign-in only on LIVE). Network from this laptop to Vercel slow (OPS-06) — not caused by the release. |
+
 Not covered by the Stage 1 regression: LIVE (not touched), a real phone, the scheduled task itself (not installed yet).

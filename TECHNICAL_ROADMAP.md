@@ -103,6 +103,7 @@ Nothing is removed without approval. All candidates are listed for a decision.
 | OPS-03 | A release can go out without its migration. On 15 Dec, 0041 was missing on LIVE until applied by hand. | Memory note, 15 Dec | Medium | A health check that compares the code's expected migration with `schema_migrations`; a release checklist step `npm run db:status -- --env-file .env.neon`. | S |
 | OPS-04 | No error monitoring: only Vercel function logs (short retention). Client errors are not collected. | **Code** | Medium | **Owner, 15 Dec:** a free external service (no extra DB load). | S–M |
 | OPS-05 | Several Claude sessions share one working tree and branch. This has already caused lost and reverted commits (24 Nov, 4 Dec, 14 Dec). | Memory notes | Medium (process) | One git worktree per session/feature branch, merged into development. | S |
+| OPS-06 | From the owner's laptop connection on 15 Dec, every request to Vercel's standard address range (76.76.21.21, 216.198.79.x, 64.29.17.x) took 15–60 s, **including a static file and the deployment from before the release**, while Google, vercel.com and nextjs.org on their own addresses answered in 0.3–0.6 s. Forcing nextjs.org through 76.76.21.21 made it 58 s. So it is the internet route, not the app; a custom domain would use the same addresses and not help. | **Measured** (curl timings) | High if staff phones see it | Owner checks the site on a phone with mobile data and on the office Wi-Fi. If only one provider is slow: report it to that provider / use the other. If it lasts: ask Vercel support with the timings. No code change. | — |
 | CODE-01 | Very large components: salesman-dashboard 3,167 lines, biller-dashboard 2,826, billing-scanner-page 1,951. They are hard to change safely, and every change risks the busiest screens. | **Measured** (wc) | Medium | Split by view (list / new order / detail; queue / scan / receipts) only when a stage touches them. No big-bang rewrite. | L (incremental) |
 | CODE-02 | `eslint .` fails with 15 errors (unused destructured variables in 2 files; a CommonJS script linted as ESM), so lint cannot be used as a gate. | **Measured** | Low | Fix the 2 files; lint `scripts/**/*.cjs` as CommonJS. | S |
 | CODE-03 | Test files are hand-listed in `package.json`, so a new test file is easily left out. | **Code** | Low | Use a glob (`tests/**/*.test.ts`, `tests/db/*.test.ts`). | S |
@@ -130,7 +131,7 @@ Each stage: Git checkpoint on `development` → change → `npm run typecheck`, 
 targeted browser check → docs updated → owner review. No push, merge, deploy or LIVE migration without explicit
 approval.
 
-### Stage 1 progress (15 Dec 2026) — on `development`, NOT live, nothing pushed
+### Stage 1 (15 Dec 2026) — LIVE since 15 Dec (main 7017c03, Vercel Ready in 45 s; no migration)
 
 Checkpoint before the stage: `99f7a3e`.
 
