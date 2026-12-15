@@ -140,10 +140,11 @@ Checkpoint before the stage: `99f7a3e`.
 | OPS-01 | `a1206a4` | `docs/runbooks/production-release.md` rewritten for LIVE = ep-fancy-feather / TEST = ep-royal-tooth; the 18 Nov runbook kept as `2026-11-18-first-release.md` with a "do not follow" banner. | Every command checked against the scripts' real options. |
 | OPS-03 | `b903bea` | `migrate.ts status --fail-if-pending` (exit 2) and `npm run db:check-live`; required step 4 of the runbook. | Run on TEST: "All migrations applied.", exit 0. |
 | BIZ-01 | `23f50a2` | Biller screen sends the status it saw; a repeated request returns the existing bill; a different bill on an order someone else just billed is refused. No migration. | 3 unit + 5 DB tests; existing billing DB suites 27/27. |
-| OPS-02 | `f094597` | `backup.ts --gzip --keep-days`, restore reads `.gz`, `scripts/db/daily-backup.cmd` for Task Scheduler (Google Drive folder, 30 days, OK/FAILED marker files). | TEST: 17 MB → 1.6 MB; restore of the gzip copy into a scratch schema 63/63 tables, consistency checks pass; success and failure markers. **Not yet scheduled** — needs the owner's answers below. |
+| OPS-02 | `f094597` | `backup.ts --gzip --keep-days`, restore reads `.gz`, `scripts/db/daily-backup.cmd` for Task Scheduler (Google Drive folder, 30 days, OK/FAILED marker files). | TEST: 17 MB → 1.6 MB; restore of the gzip copy into a scratch schema 63/63 tables, consistency checks pass; success and failure markers. Read-only LIVE login `backup_reader` created 15 Dec after a LIVE backup (writes refused twice over; its backup = full-login backup, 63 tables / 43,640 rows; 1.0 MB). **Not yet scheduled:** owner sets up the office PC with docs/runbooks/daily-backup-setup.md. |
 
-Still to do for OPS-02 (owner): which computer runs it, the Google Drive folder, the time, and whether to create a
-read-only database login for backups on LIVE (see §5).
+Still to do for OPS-02 (owner): set up the office PC with [docs/runbooks/daily-backup-setup.md](docs/runbooks/daily-backup-setup.md)
+(Node.js, Git, Google Drive for desktop, copy `.env.backup` by pen drive, schedule 13:30), then check Drive for
+LAST-BACKUP-OK.txt. First monthly restore test: mid-January 2027.
 
 ## 4. Per-change cost statement for Stage 1 (as required by AGENTS.md)
 
@@ -179,4 +180,5 @@ Answered 15 Dec 2026:
 
 | 4 | One word for the shops we sell to | **Party** | UI-06: staff screens say Party everywhere (Stage 8). |
 | — | How backups reach Google Drive | **Office PC**: scheduled task saves into a Google Drive for desktop folder | OPS-02 built that way. |
+| — | Backup computer, time, login | **A different office PC, 13:30 daily, read-only LIVE login** | `backup_reader` created on LIVE 15 Dec; `daily-backup.cmd` uses `.env.backup` by default. |
 | — | Start Stage 1 | **Approved** 15 Dec (development branch, TEST DB only; nothing live without a separate OK) | Stage 1 in progress. |
