@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { sql } from 'drizzle-orm'
 import { createHarness, harnessEnabled, type Harness } from './_harness'
 import { buildStockPhotoList } from '../../lib/stock-photos/list'
-import { finishPhotoRun, photoRun, SETTING_PHOTOS, SETTING_PHOTOS_RUNS } from '../../lib/stock-photos/settings'
+import { finishPhotoRun, loadPhotoPanel, markPhotoRequestPicked, photoRun, SETTING_PHOTOS, SETTING_PHOTOS_REQUEST, SETTING_PHOTOS_RUNS } from '../../lib/stock-photos/settings'
 
 // WhatsApp stock photos (owner, 15 Dec 2026): article colours with a photo and pairs in stock or still
 // to come on an open Relaxo bill; sizes in stock, sizes arriving; latest MRP; extra discount; and the
@@ -123,5 +123,31 @@ describe('stock photos (integration)', { skip: !harnessEnabled() && 'set TEST_DB
     assert.deepEqual(it.ranges[0].oldMrp, [{ mrp: 449, sizes: ['6'] }])
     // Pairs per size by label MRP (for the details sheet): size 6 = the two old boxes, size 8 = one new.
     assert.deepEqual(it.ranges[0].stock, [{ size: '6', pairs: 2, byMrp: [{ mrp: 449, pairs: 2 }] }, { size: '8', pairs: 1, byMrp: [{ mrp: 499, pairs: 1 }] }])
+  })
+
+  test('Send now: the screen sees asked → picked up by the office PC → last sent', async () => {
+    const id = new Date().toISOString()
+    await h.db.execute(sql`INSERT INTO app_settings (key, value) VALUES (${SETTING_PHOTOS_REQUEST}, ${JSON.stringify({ id, picks: { show: 'all' }, byName: 'Harsh' })}::jsonb)`)
+    let panel = await loadPhotoPanel(h.db)
+    assert.equal(panel.request?.id, id)
+    assert.equal(panel.request?.pickedAt, null)
+    assert.deepEqual(panel.hours, { from: 9, to: 21 }) // default sending hours
+
+    const run = await photoRun(h.db, `manual:${id}`)
+    assert.equal(run?.kind, 'manual')
+    await markPhotoRequestPicked(h.db, run!.id)
+    panel = await loadPhotoPanel(h.db)
+    const picked = panel.request?.pickedAt
+    assert.ok(picked && !Number.isNaN(Date.parse(picked)))
+    await markPhotoRequestPicked(h.db, run!.id) // a resumed run keeps the first time
+    assert.equal((await loadPhotoPanel(h.db)).request?.pickedAt, picked)
+
+    assert.equal(await finishPhotoRun(h.db, run!.id, run!.items.map((i) => ({ key: i.key, sig: i.sig }))), true)
+    panel = await loadPhotoPanel(h.db)
+    assert.equal(panel.request, null)
+    assert.equal(panel.last?.kind, 'manual')
+    assert.equal(panel.last?.photos, run!.items.length)
+    assert.deepEqual(panel.last?.groups, ['Retailers'])
+    assert.equal(panel.last?.byName, 'Harsh')
   })
 })

@@ -2,8 +2,10 @@
 // Server only. Kept in app_settings (migration 0009), so no new table:
 //
 //   stockPhotos.settings  { groups, auto, everyDays, autoPicks, newArrivals, perDay } — admin
-//   stockPhotos.request   { id, picks, byName }: "Send to groups now" pressed; gone once sent
+//   stockPhotos.request   { id, picks, byName, pickedAt }: "Send to groups now" pressed; pickedAt = the
+//                         PC fetched its photos (it is sending); gone once sent
 //   stockPhotos.runs      { fullAt, newAt }: when the PC last finished the full list / new arrivals
+//   stockPhotos.last      { at, kind, photos, groups, byName }: what the PC last finished (the screen shows it)
 //   stockPhotos.snapshot  { items: key → what that photo showed when sent } (new arrivals compare to it)
 //
 // The PC learns what is due inside the outbox call it already makes (lib/payments/whatsapp.ts), so
@@ -12,7 +14,7 @@
 import { sql } from 'drizzle-orm'
 import type { Actor, Db, DbOrTx } from '@/lib/db/types'
 import { audit } from '@/lib/audit'
-import { SETTING_WA_STATUS } from '@/lib/settings/messages'
+import { SETTING_MESSAGES, SETTING_WA_STATUS, normalizeMessageSettings } from '@/lib/settings/messages'
 import { buildStockPhotoList } from './list'
 export type { WaGroup } from './model'
 import {
@@ -24,6 +26,7 @@ export const SETTING_PHOTOS = 'stockPhotos.settings'
 export const SETTING_PHOTOS_REQUEST = 'stockPhotos.request'
 export const SETTING_PHOTOS_RUNS = 'stockPhotos.runs'
 export const SETTING_PHOTOS_SNAPSHOT = 'stockPhotos.snapshot'
+export const SETTING_PHOTOS_LAST = 'stockPhotos.last'
 
 /** New arrivals are looked for at most this often (the PC looks at 9:00, 15:00 and on wake emails). */
 export const NEW_CHECK_GAP_HOURS = 3
@@ -73,8 +76,11 @@ export function cleanPhotoSettings(raw: unknown): PhotoSettings {
   return s
 }
 
-export interface PhotoRequest { id: string; picks: PhotoPicks; byName: string }
+/** pickedAt: when the office PC fetched the photos of this request (it is sending them). */
+export interface PhotoRequest { id: string; picks: PhotoPicks; byName: string; pickedAt?: string | null }
 export interface PhotoRuns { fullAt: string | null; newAt: string | null }
+/** The run the office PC finished last: when, which kind, how many photos, to whom, asked by whom. */
+export interface PhotoLast { at: string; kind: DueKind; photos: number; groups: string[]; byName: string | null }
 
 export type DueKind = 'manual' | 'full' | 'new'
 export interface PhotoDue { kind: DueKind; id: string; perDay: number }
@@ -118,7 +124,19 @@ export function cleanRuns(v: unknown): PhotoRuns {
 export function cleanRequest(v: unknown): PhotoRequest | null {
   const x = (v && typeof v === 'object' ? v : null) as Record<string, unknown> | null
   if (!x?.id) return null
-  return { id: String(x.id).slice(0, 40), picks: cleanPicks(x.picks), byName: String(x.byName ?? '').slice(0, 80) }
+  const picked = typeof x.pickedAt === 'string' && !Number.isNaN(Date.parse(x.pickedAt)) ? x.pickedAt : null
+  return { id: String(x.id).slice(0, 40), picks: cleanPicks(x.picks), byName: String(x.byName ?? '').slice(0, 80), pickedAt: picked }
+}
+
+export function cleanLast(v: unknown): PhotoLast | null {
+  const x = (v && typeof v === 'object' ? v : null) as Record<string, unknown> | null
+  if (!x || typeof x.at !== 'string' || Number.isNaN(Date.parse(x.at))) return null
+  const kind = (['manual', 'full', 'new'] as const).find((k) => k === x.kind) ?? 'manual'
+  return {
+    at: x.at, kind, photos: Math.max(0, Math.floor(Number(x.photos) || 0)),
+    groups: Array.isArray(x.groups) ? x.groups.slice(0, 10).map((g) => String(g).slice(0, 80)) : [],
+    byName: typeof x.byName === 'string' ? x.byName.slice(0, 80) : null,
+  }
 }
 
 // ── the screen ──────────────────────────────────────────────────────────────────
@@ -128,30 +146,52 @@ export interface PhotoPanel {
   /** Groups the office PC's WhatsApp is in (it reports them when it connects). */
   available: WaGroup[]
   connected: boolean
+  /** When the office PC last reported its WhatsApp state to this site (null = never). */
+  heardAt: string | null
+  /** The PC's sending hours, India time (Master → Settings): from:00 up to to:00. */
+  hours: { from: number; to: number }
   runs: PhotoRuns
   request: PhotoRequest | null
+  /** What the PC finished last (null = nothing yet on this site). */
+  last: PhotoLast | null
   savedByName: string | null
   savedAt: string | null
+  /** This site uses the LIVE database (the only one the office PC reads). Set by the action. */
+  live: boolean
 }
 
 /** The office-PC part of the Stock photos screen. 1 query. */
-export async function loadPhotoPanel(db: DbOrTx): Promise<PhotoPanel> {
-  const r = (await db.execute<{ settings: unknown; savedByName: string | null; savedAt: string | null; status: unknown; runs: unknown; request: unknown }>(sql`
+export async function loadPhotoPanel(db: DbOrTx): Promise<Omit<PhotoPanel, 'live'>> {
+  const r = (await db.execute<{ settings: unknown; savedByName: string | null; savedAt: string | null; status: unknown; runs: unknown; request: unknown; last: unknown; messages: unknown }>(sql`
     SELECT s.value AS settings, s."updatedByName" AS "savedByName", s."updatedAt" AS "savedAt",
            (SELECT value FROM app_settings WHERE key = ${SETTING_WA_STATUS}) AS status,
            (SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS_RUNS}) AS runs,
-           (SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS_REQUEST}) AS request
+           (SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS_REQUEST}) AS request,
+           (SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS_LAST}) AS last,
+           (SELECT value FROM app_settings WHERE key = ${SETTING_MESSAGES}) AS messages
     FROM (SELECT 1) one LEFT JOIN app_settings s ON s.key = ${SETTING_PHOTOS}`)).rows[0]
-  const st = (r.status ?? {}) as { state?: string; groups?: unknown }
+  const st = (r.status ?? {}) as { state?: string; groups?: unknown; at?: unknown }
+  const m = normalizeMessageSettings(r.messages)
   return {
     settings: normalizePhotoSettings(r.settings),
     available: cleanGroups(st.groups),
     connected: st.state === 'connected',
+    heardAt: typeof st.at === 'string' && !Number.isNaN(Date.parse(st.at)) ? new Date(st.at).toISOString() : null,
+    hours: { from: m.sendFrom, to: m.sendTo },
     runs: cleanRuns(r.runs),
     request: cleanRequest(r.request),
+    last: cleanLast(r.last),
     savedByName: r.savedByName,
     savedAt: r.savedAt ? new Date(r.savedAt).toISOString() : null,
   }
+}
+
+/** The PC fetched the photos of a "Send now": note when (once), so the screen can say it is sending. 1 statement. */
+export async function markPhotoRequestPicked(db: DbOrTx, runId: string): Promise<void> {
+  if (!runId.startsWith('manual:')) return
+  await db.execute(sql`
+    UPDATE app_settings SET value = value || jsonb_build_object('pickedAt', now())
+    WHERE key = ${SETTING_PHOTOS_REQUEST} AND value->>'id' = ${runId.slice('manual:'.length)} AND NOT (value ? 'pickedAt')`)
 }
 
 async function put(tx: DbOrTx, key: string, value: unknown, actor: Actor | null) {
@@ -256,6 +296,11 @@ export async function finishPhotoRun(db: Db, askedId: string, sent: Array<{ key:
     await put(tx, SETTING_PHOTOS_SNAPSHOT, { items: snap }, null)
     await put(tx, SETTING_PHOTOS_RUNS, runs, null)
     if (due.kind === 'manual') await tx.execute(sql`DELETE FROM app_settings WHERE key = ${SETTING_PHOTOS_REQUEST} AND value->>'id' = ${all.request!.id}`)
+    // What the screen shows as "Last sent" (a new-arrivals look that found nothing keeps the earlier one).
+    if (due.kind === 'manual' || sent.length) {
+      const last: PhotoLast = { at: now, kind: due.kind, photos: sent.length, groups: all.settings.groups.map((g) => g.name), byName: due.kind === 'manual' ? all.request!.byName : null }
+      await put(tx, SETTING_PHOTOS_LAST, last, null)
+    }
     if (sent.length) await audit(tx, { actor: null, action: 'stock_photos.sent', entityType: 'app_setting', entityId: SETTING_PHOTOS_RUNS, after: { kind: due.kind, photos: sent.length, groups: all.settings.groups.map((g) => g.name) } })
   })
   return true
