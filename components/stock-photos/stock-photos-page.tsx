@@ -465,9 +465,6 @@ function OfficePanel({ initial, picks, countOf }: { initial: PhotoPanel | null; 
 // ── "Send now" and what became of it ─────────────────────────────────────────────
 
 const timeOnly = (iso: string) => new Date(iso).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' })
-const hourText = (h: number) => `${h}:00`
-/** The hour now in India (sending hours are India time). */
-const indiaHour = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', hourCycle: 'h23' }).format(new Date()))
 const KIND_TEXT = { manual: 'Send now', full: 'automatic full list', new: 'new arrivals' } as const
 
 type StepState = 'done' | 'busy' | 'wait' | 'bad' | 'todo'
@@ -498,23 +495,18 @@ function SendStatus({ panel, picks, countOf, busy, onSend, onCancel, onLink, onC
   panel: PhotoPanel; picks: PhotoPicks; countOf: (p: PhotoPicks) => number; busy: string | null
   onSend: () => void; onCancel: () => void; onLink: () => void; onCheck: () => void
 }) {
-  const { request: req, last, hours } = panel
+  const { request: req, last } = panel
   const to = panel.settings.groups.map((g) => g.name).join(', ')
-  const h = indiaHour()
-  const inHours = h >= hours.from && h < hours.to
-  const later = h < hours.from ? `today at ${hourText(hours.from)}` : `tomorrow at ${hourText(hours.from)}`
 
   if (req) {
     const n = countOf(req.picks)
     let step2: React.ReactNode
     if (req.pickedAt) {
-      step2 = <Step state="busy" title={`The office PC is sending them (since ${timeOnly(req.pickedAt)})`}>One photo every few seconds, so {n} photo{n === 1 ? '' : 's'} take about {Math.max(1, Math.round((n * panel.settings.groups.length * 8) / 60))} min. They appear in WhatsApp one by one.</Step>
+      step2 = <Step state="busy" title={`The office PC is sending them (since ${timeOnly(req.pickedAt)})`}>One photo every 6–7 seconds (a safe pace for WhatsApp), so {n} photo{n === 1 ? '' : 's'} take about {Math.max(1, Math.round((n * panel.settings.groups.length * 6.5) / 60))} min. They appear in WhatsApp one by one.</Step>
     } else if (!panel.live) {
       step2 = <Step state="bad" title="Will not be sent: this is the test site">The office PC reads only the live site. Take this back and press Send on shayona-footwear.vercel.app.</Step>
     } else if (!panel.connected) {
-      step2 = <Step state="bad" title="The office PC's WhatsApp is not connected"><button type="button" onClick={onLink} className="font-semibold text-primary underline underline-offset-2">Link it</button>; the photos go as soon as it is connected{inHours ? '' : ` and it is sending hours (${hourText(hours.from)}–${hourText(hours.to)})`}.</Step>
-    } else if (!inHours) {
-      step2 = <Step state="wait" title={`Waiting for sending hours: starts ${later}`}>The office PC sends only between {hourText(hours.from)} and {hourText(hours.to)} (Master → Settings). Nothing has gone yet.</Step>
+      step2 = <Step state="bad" title="The office PC's WhatsApp is not connected"><button type="button" onClick={onLink} className="font-semibold text-primary underline underline-offset-2">Link it</button>; the photos go as soon as it is connected.</Step>
     } else {
       step2 = <Step state="wait" title="Waiting for the office PC to start">Usually within a minute. If nothing changes in 5 minutes, check that the office PC is on and the sender window is open.</Step>
     }
@@ -548,7 +540,6 @@ function SendStatus({ panel, picks, countOf, busy, onSend, onCancel, onLink, onC
           <Send className="h-4 w-4" />{busy === 'now' ? 'Asking…' : `Send ${n} photo${n === 1 ? '' : 's'} to ${noGroups ? 'the groups' : to} now`}
         </button>
         {noGroups && <span className="text-xs text-muted-foreground">Choose and save the groups or numbers first.</span>}
-        {!noGroups && !inHours && <span className="text-xs text-muted-foreground">Outside sending hours ({hourText(hours.from)}–{hourText(hours.to)}): they will go {later}.</span>}
       </div>
     </div>
   )
