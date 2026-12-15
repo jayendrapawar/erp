@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState, useTransition } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState, useTransition } from 'react'
 import { PageHeader } from '@/app/orders/_components/shared'
 import { PageNav } from '@/components/page-nav'
 import Link from 'next/link'
@@ -10,7 +10,8 @@ import { useUrlFilters } from '@/lib/use-url-filters'
 import { useListKeys } from '@/lib/shortcuts/list'
 import { useTabKeys } from '@/lib/shortcuts/tabs'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { OverviewTab } from './overview-tab'
+import { OverviewLoading, OverviewTab } from './overview-tab'
+import type { InventoryInsights } from '@/lib/inventory/insights'
 import { FilterBar, FiltersButton, activeFilterCount, type ColumnFilterDef, type FilterValues } from '@/components/column-filters'
 import { SEGMENTS } from '@/lib/catalog/assortments'
 
@@ -33,6 +34,8 @@ import { DialogKeys } from '@/components/dialog-keys'
 interface Props {
   initialSummary: StockSummary
   initialStock: { rows: StockVariant[]; total: number }
+  /** Overview figures started on the server with the page (streamed); null = load them on the phone. */
+  initialInsights?: Promise<InventoryInsights | null>
   staff: { id: string; name: string }[]
   canAdjust: boolean
   /** Shows the Stocktake button (the godown count at /scanner, scan.record). */
@@ -99,11 +102,19 @@ const errText = (e: unknown, fallback: string) => (e instanceof Error && e.messa
 const INVENTORY_TABS = ['overview', 'stock', 'movements', 'dispatch'] as const
 const INVENTORY_LABEL: Record<string, string> = { overview: 'Overview', stock: 'Stock', movements: 'Movements', dispatch: 'Unscanned dispatch' }
 
-export function InventoryPage({ initialSummary, initialStock, staff, canAdjust, canStocktake, canStockPhotos }: Props) {
+export function InventoryPage({ initialSummary, initialStock, initialInsights, staff, canAdjust, canStocktake, canStockPhotos }: Props) {
   const [summary, setSummary] = useState(initialSummary)
   const [tab, setTab] = useHashTab(INVENTORY_TABS, 'overview')
   useTabKeys(INVENTORY_TABS.map((t) => ({ value: t, label: INVENTORY_LABEL[t] })), setTab, { group: 'Inventory tabs' })
   const [openId, setOpenId] = useState<number | null>(null)
+  // Overview stays on the page once shown, so going back to it is instant (no new server call). The
+  // figures sent with the page are used only if Overview opens within 2 minutes; later it loads fresh.
+  const pageLoadedAt = useRef(0)
+  const [overview, setOverview] = useState<{ fromPage: boolean } | null>(null)
+  useEffect(() => { if (!pageLoadedAt.current) pageLoadedAt.current = Date.now() }, [])
+  useEffect(() => {
+    if (tab === 'overview') setOverview((o) => o ?? { fromPage: Date.now() - (pageLoadedAt.current || Date.now()) < 120_000 })
+  }, [tab])
   const [stockPatch, setStockPatch] = useState<StockVariant | null>(null)
 
   const refreshSummary = useCallback(() => { getStockSummary().then(setSummary).catch(() => {}) }, [])
@@ -167,8 +178,12 @@ export function InventoryPage({ initialSummary, initialStock, staff, canAdjust, 
             <TabsTrigger value="movements" className="text-xs sm:text-sm">Movements</TabsTrigger>
             <TabsTrigger value="dispatch" className="text-xs sm:text-sm">Unscanned dispatch ({num.format(summary.unscannedDispatch)})</TabsTrigger>
           </TabsList>
-          <TabsContent value="overview">
-            {tab === 'overview' && <OverviewTab onOpen={setOpenId} />}
+          <TabsContent value="overview" keepMounted>
+            {overview && (
+              <Suspense fallback={<OverviewLoading />}>
+                <OverviewTab onOpen={setOpenId} initial={overview.fromPage ? initialInsights : undefined} />
+              </Suspense>
+            )}
           </TabsContent>
           <TabsContent value="stock">
             <StockTab initial={initialStock} onOpen={setOpenId} patch={stockPatch} />

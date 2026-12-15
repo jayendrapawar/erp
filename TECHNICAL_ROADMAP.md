@@ -166,6 +166,27 @@ Owner rule for every change from here (15 Dec 2026): **fine with changes as long
 | BIZ-03 phone numbers in party names | Review list made from LIVE with the read-only login (nothing changed): 282 of 905 names contain a number; in 262 it is already the party's phone field (nothing lost by removing it); 20 have a non-mobile number to check; 26 would clash with another party's name after the change (keep area/town). Rule: remove only phone numbers, keep area text in brackets. File (customer phones, outside git): `D:/Projects/shayona-audit-2026-12-15/party-name-cleanup-2026-12-15.xlsx`. **Waiting for the owner's decisions** (OK / change / skip per row); then one LIVE transaction after a backup, with an audit record and a catalogue version bump. |
 
 
+
+### Owner report 15 Dec: "Inventory took 7 s" (PERF-05) — fixed on `development` (eadb7ae), NOT live
+
+Site itself fast on the owner's phone (so OPS-06 is this laptop's connection only). Measured: database time on LIVE
+(read-only login) 0.2–0.6 s for the page + 0.6–0.75 s for the Overview figures; the phone then waited for a second
+request (Overview, 346 KB) after the page arrived, and switching tabs and back re-fetched everything. Fix: Overview
+figures start on the server with the page and stream in the same response; the Overview stays mounted once shown.
+Dev, phone with 4× slower CPU: Overview visible 2.1 s (was 3.7 s) first time, 1.4 s (was 2.7 s) after; Stock →
+Overview 0.8–0.9 s with 0 server calls (was 3.8 s). The rest of a slow FIRST open of the day is Neon waking up
+(0.25 CU) + Vercel starting the function — infrastructure, not code. Freshness: page figures used only if Overview opens
+within 2 min; Refresh button unchanged.
+
+### Stage 4 — Database (15 Dec 2026)
+
+| Item | Result |
+|---|---|
+| DB-01 | Migration **0042** (`0a29311`): indexes `order_items("orderId")`, `bill_lines("orderId")`. TEST: one order's lines Seq Scan 47 pages 5.5 ms → Index Scan 2 pages 0.04 ms. Applied on TEST and, after backup `2026-12-15T11-57-36-033Z`, on **LIVE** (349 ms). Order/billing DB suites pass. The code needs no change, so LIVE has the index already. |
+| DB-02 | Deferred on evidence: orders (258 on TEST, 20 on LIVE) and sale_bills are still tiny; re-measure with pg_stat_statements when LIVE passes ~5,000 orders. |
+| DB-05 | pg_stat_statements on TEST (done earlier). |
+| DB-03 | Moves to Stage 5 with PERF-02 (same code). |
+
 ## 4. Per-change cost statement for Stage 1 (as required by AGENTS.md)
 
 **PERF-01: salesman list refresh**
