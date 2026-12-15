@@ -93,10 +93,10 @@ counts below.
 | picker — /home | 1166 | none | 3 | 3 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
 | admin — /home | 1389 | none | 2 | 7 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
 | admin — /dashboard | 1389 | none | 26 | 22 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
-| admin — /inventory | 1602 | none | 13 | 273 | 360/768/1366 | Header buttons overlap subtitle at 360 (UI-04); tab resets on resize (UI-01) |
+| admin — /inventory | 1602 | none | 13 | 273 | 360/768/1366 | Header buttons overlap subtitle at 360 (UI-04); UI-01 withdrawn (test artefact) |
 | admin — /payments | 1365 | none | 12 | 1 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
 | admin — /inventory#stock | 1596 | none | 13 | 405 | 360/768/1366 | Reviewed 360: header overlap (UI-04); date inputs show placeholder dashes |
-| admin — /inventory#movements | 621 | none | 9 | 56 | 360/768/1366 | Tab resets to Overview when resized to desktop (UI-01, reproduced separately) |
+| admin — /inventory#movements | 621 | none | 9 | 56 | 360/768/1366 | UI-01 withdrawn: was a test artefact (see below) |
 | admin — /inventory/cartons | 1260 | none | 7 | 3 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
 | admin — /inventory/photos | 1383 | none | 4 | 1 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
 | admin — /payments#collections | 1513 | none | 12 | 1 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
@@ -111,7 +111,7 @@ counts below.
 | admin — /scanner | 1827 | none | 7 | 6 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
 | admin — /master | 2577 | none | 35 | 137 | 360/768/1366 | Tablet 768: Users table squeezed, words split mid-word, Assign Role cut (UI-02) |
 | admin — /master#vendors | 1893 | none | 27 | 2826 | 360/768/1366 | Reviewed 360: Active badge wraps “Activ/e” (UI-03); phone numbers inside party names (BIZ-03) |
-| admin — /master#articles | 1589 | none | 58 | 471 | 360/768/1366 | Reviewed 360 (fine) and 768 (showed Users content while sidebar said Articles — UI-01, intermittent) |
+| admin — /master#articles | 1589 | none | 58 | 471 | 360/768/1366 | Reviewed 360 (fine) and 768 (showed Users content once — same test artefact as UI-01) |
 | admin — /master#assortments | 1030 | none | 53 | 872 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
 | admin — /master#bill | 1181 | none | 18 | 22 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
 | admin — /master#settings | 912 | none | 12 | 16 | 360/768/1366 | Metrics only; screenshot not yet reviewed by eye |
@@ -123,7 +123,7 @@ counts below.
 | dispatcher — /orders | 2705 | none | 120 | 333 | 360/768/1366 | Reviewed 360: layout fine; 100+ targets < 32 px (UI-07) |
 
 Additional runtime checks:
-- **UI-01 reproduced**: `/inventory#movements` at 390 → resize to 1366 → content shows Overview while the address
+- **UI-01 — WITHDRAWN 15 Dec (test artefact, not a bug).** First recorded as "tab resets to Overview after resizing". Re-tested with reload detection: Puppeteer reloads the page whenever phone emulation (isMobile/hasTouch) changes, and on the dev build the tab from the address is applied ~1.5 s after load; the first checks looked after 0.8 s. With 3 s waits, /inventory#movements, #stock, /master#articles and /payments#bank keep their tab at 390 → 1366 → 390. A real phone does not reload when rotated.
   keeps `#movements`, and stays Overview after resizing back. `/master#articles` and `/payments#bank` kept their tab
   in the repeat run. Master lost its tab once in the batch run.
 
@@ -163,5 +163,6 @@ Additional runtime checks:
 
 | 15 Dec 2026 | Stage 1 release to LIVE | main 7017c03 (= development ca89abd tree) | **PASS** (release worktree) | **PASS** 315/315 (committed tests only) | not re-run (same code as the 218/218 run; later commits docs + backup script) | `next build --webpack` PASS; LIVE migration check "All migrations applied" (exit 0); Vercel Production Ready; /, /sign-in, /shop/sign-in, /orders answer 200. Signed-in pages NOT checked (Google sign-in only on LIVE). Network from this laptop to Vercel slow (OPS-06) — not caused by the release. |
 | 15 Dec 2026 | Stage 2 security (SEC-01…04) | development 0b31232, clean worktree | **PASS** | **PASS** 315/315 | **PASS** 223/223 in 45 suites (+5 shop PIN), 21 min | `next build --webpack` PASS; SEC-01 real action calls as salesman/admin/dispatcher; SEC-02 20 parallel wrong PINs → 5 checked; SEC-03 verified TLS to TEST + LIVE; SEC-04 headers present, shop editor frame + 6 screens without policy errors |
+| 15 Dec 2026 | Stage 2 release to LIVE | main a49f931 (code = tested 0b31232) | — | — | — | LIVE migration check exit 0; Vercel Production Ready (37 s); new headers present on https://shayona-footwear.vercel.app |
 
 Not covered by the Stage 1 regression: LIVE (not touched), a real phone, the scheduled task itself (not installed yet).

@@ -69,7 +69,7 @@ Severity: Critical / High / Medium / Low. Complexity: S (≤ ½ day), M (1–2 d
 
 | ID | Screen | Issue | Evidence | Sev | Fix | Cx |
 |---|---|---|---|---|---|---|
-| UI-01 | Inventory (also seen once on Master) | Resizing or rotating across the phone/desktop layout resets the tab (Movements → Overview) while the address still says `#movements`. It stays wrong after going back. | **Measured** (reproduced) | Medium | Tab state follows the hash in both layouts (`use-hash-tab`). | S |
+| UI-01 | Inventory (also seen once on Master) | **WITHDRAWN 15 Dec — test artefact, not a bug** (Puppeteer reloads the page when phone emulation changes; the check ran before the dev build applied the tab; with proper waits all tabs persist). Original note: Resizing or rotating across the phone/desktop layout resets the tab (Movements → Overview) while the address still says `#movements`. It stays wrong after going back. | **Measured** (reproduced) | Medium | Tab state follows the hash in both layouts (`use-hash-tab`). | S |
 | UI-02 | Master → Users at tablet width (768) | The table is squeezed by the sidebar. Words break mid-word ("Hars h", "Salesma n") and the Assign Role column is cut off. | **Measured** (screenshot) | Medium | Card layout below ~1024 px, or collapse the sidebar on tablets. | S–M |
 | UI-03 | Master → Retailers (360) | The "Active" badge wraps into "Activ / e" next to long party names. | **Measured** | Low | `whitespace-nowrap shrink-0` on badges. | S |
 | UI-04 | Inventory header (360) | The Photos/Stocktake buttons overlap the subtitle. | **Measured** | Low | Header wraps below the title on narrow screens. | S |
@@ -118,7 +118,7 @@ the live app down (Neon Free suspension). It is a small, low-risk change.
 |---|---|---|---|
 | **1. Keep the live app up + protect data** | PERF-01, OPS-02 (scheduled backup), OPS-01 (runbook), OPS-03 (migration check), BIZ-01 | Availability and recoverability come before everything else. | Approve start (backup storage: Google Drive, decided) |
 | **2. Security** | SEC-01, SEC-02, SEC-04, SEC-03 | Small, isolated fixes. | Approve; decide SEC-05 |
-| **3. Broken workflows** | UI-01 (tab reset), BIZ-03 data clean-up list (BIZ-02 closed) | Workflow-level faults found in the audit. | Party-name clean-up |
+| **3. Broken workflows** | BIZ-03 data clean-up list (UI-01 withdrawn, BIZ-02 closed) | Workflow-level faults found in the audit. | Party-name clean-up |
 | **4. Database** | DB-01 (2 indexes, migration), DB-03, DB-05 on TEST | Needs a migration on TEST and then LIVE. | Approve migration |
 | **5. Performance** | PERF-02 (catalogue out of page HTML), PERF-03 (Master per tab) | Builds on Stage 1; measure before/after. | Approve |
 | **6. Feature clean-up** | Remove `/orders/picker`; merge translations and the QR adapter; inspect legacy tables | Only after approval, item by item. | Approve each removal |
@@ -147,7 +147,7 @@ Still to do for OPS-02 (owner): set up the office PC with [docs/runbooks/daily-b
 (Node.js, Git, Google Drive for desktop, copy `.env.backup` by pen drive, schedule 13:30), then check Drive for
 LAST-BACKUP-OK.txt. First monthly restore test: mid-January 2027.
 
-### Stage 2 — Security (15 Dec 2026) — on `development`, NOT live
+### Stage 2 — Security (15 Dec 2026) — LIVE since 15 Dec (main a49f931, no migration)
 
 Owner rule for every change from here (15 Dec 2026): **fine with changes as long as they do not slow the app.**
 
@@ -157,6 +157,13 @@ Owner rule for every change from here (15 Dec 2026): **fine with changes as long
 | SEC-02 | `f23256e` | Shop PIN: an attempt is reserved atomically before the PIN is checked; the last try locks for 15 min; a stuck count self-heals (`lib/shop/pin-attempts.ts`). | +1 small UPDATE on a successful sign-in (~5 ms, rare) | DB test: 20 wrong PINs at once → exactly 5 checked, then locked; 5 tests; existing shop tests pass. |
 | SEC-03 | `f6dafac` | **Was not a real gap**: measured that `sslmode=require` in the URL already made pg verify Neon's certificate. The misleading `rejectUnauthorized: false` now says `true`. | none | TEST and LIVE connect verified with and without sslmode in the URL. |
 | SEC-04 | `0b31232` | X-Frame-Options SAMEORIGIN, frame-ancestors 'self', nosniff, Referrer-Policy, Permissions-Policy (camera/mic/location for this site). Full CSP not set (needs a report-only trial). | none | Headers present; shop editor frame loads; no policy errors on 6 screens. |
+
+### Stage 3 — Broken workflows (15 Dec 2026)
+
+| Item | Result |
+|---|---|
+| UI-01 tab reset | **Withdrawn — not a bug.** Re-tested with reload detection: a test-tool artefact (page reload on emulation change + slow dev hydration). Nothing to change. |
+| BIZ-03 phone numbers in party names | Review list made from LIVE with the read-only login (nothing changed): 282 of 905 names contain a number; in 262 it is already the party's phone field (nothing lost by removing it); 20 have a non-mobile number to check; 26 would clash with another party's name after the change (keep area/town). Rule: remove only phone numbers, keep area text in brackets. File (customer phones, outside git): `D:/Projects/shayona-audit-2026-12-15/party-name-cleanup-2026-12-15.xlsx`. **Waiting for the owner's decisions** (OK / change / skip per row); then one LIVE transaction after a backup, with an audit record and a catalogue version bump. |
 
 
 ## 4. Per-change cost statement for Stage 1 (as required by AGENTS.md)
