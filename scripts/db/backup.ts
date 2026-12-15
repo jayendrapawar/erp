@@ -1,6 +1,9 @@
 // Logical backup of every table in a schema (default: public).
 //
-//   npx tsx scripts/db/backup.ts --env-file .env.local [--schema public] [--out backups]
+//   npx tsx scripts/db/backup.ts --env-file .env.local [--schema public] [--out backups] [--gzip] [--keep-days 30]
+//
+// Daily copy (audit OPS-02, 15 Dec 2026): --gzip writes <table>.jsonl.gz (~10x smaller); --keep-days N
+// then deletes this endpoint's older backup folders under --out (only after this one is verified).
 //
 // Writes backups/<endpoint>/<timestamp>/ containing:
 //   manifest.json  – tables, row counts, column definitions, sequences, sha256 of each file
@@ -13,12 +16,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import zlib from 'node:zlib'
 import { arg, connect, log, resolveTarget } from './_connect'
 
 async function main() {
   const t = resolveTarget()
   const schema = arg('schema') || 'public'
   const outRoot = arg('out') || 'backups'
+  const gzip = process.argv.includes('--gzip')
+  const keepDays = arg('keep-days') ? Number(arg('keep-days')) : null
+  if (keepDays != null && (!Number.isInteger(keepDays) || keepDays < 2)) throw new Error('--keep-days must be a whole number of at least 2.')
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const dir = path.join(outRoot, t.endpoint, `${stamp}${schema === 'public' ? '' : `-${schema}`}`)
   fs.mkdirSync(dir, { recursive: true })
@@ -31,7 +38,7 @@ async function main() {
       `select table_name from information_schema.tables where table_schema = $1 and table_type = 'BASE TABLE' order by table_name`, [schema],
     )).rows.map((r) => r.table_name)
 
-    const manifest: Record<string, unknown> = { endpoint: t.endpoint, schema, takenAt: new Date().toISOString(), tables: {} as Record<string, unknown> }
+    const manifest: Record<string, unknown> = { endpoint: t.endpoint, schema, takenAt: new Date().toISOString(), ...(gzip ? { compressed: 'gzip' } : {}), tables: {} as Record<string, unknown> }
     for (const table of tables) {
       const cols = (await c.query(
         `select column_name, data_type, udt_name, is_nullable, column_default from information_schema.columns where table_schema=$1 and table_name=$2 order by ordinal_position`, [schema, table],
@@ -42,9 +49,10 @@ async function main() {
       )).rows.map((r) => r.attname)
       const order = pk.length ? pk.map((k) => `"${k}"`).join(', ') : '1'
       const rows = (await c.query(`select * from "${schema}"."${table}" order by ${order}`)).rows
-      const file = path.join(dir, `${table}.jsonl`)
-      fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : ''))
-      const written = fs.readFileSync(file, 'utf8')
+      const file = path.join(dir, `${table}.jsonl${gzip ? '.gz' : ''}`)
+      const text = rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : '')
+      fs.writeFileSync(file, gzip ? zlib.gzipSync(text) : text)
+      const written = gzip ? zlib.gunzipSync(fs.readFileSync(file)).toString('utf8') : fs.readFileSync(file, 'utf8')
       const reread = written ? written.trimEnd().split('\n').length : 0
       if (reread !== rows.length) throw new Error(`Verification failed for ${table}: wrote ${rows.length}, re-read ${reread}`)
       ;(manifest.tables as Record<string, unknown>)[table] = {
@@ -60,8 +68,23 @@ async function main() {
     await c.query('COMMIT')
     fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2))
     log(`Backup complete and verified: ${dir}`)
+    if (keepDays != null) pruneOld(path.join(outRoot, t.endpoint), path.basename(dir), keepDays)
   } finally {
     await c.end()
+  }
+}
+
+/** Delete this endpoint's backup folders older than keepDays (by their timestamp name), never the newest. */
+function pruneOld(root: string, keep: string, keepDays: number) {
+  const cutoff = Date.now() - keepDays * 86_400_000
+  for (const name of fs.readdirSync(root)) {
+    const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$/.exec(name)
+    if (!m || name === keep) continue
+    const taken = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`)
+    if (!Number.isFinite(taken) || taken >= cutoff) continue
+    if (!fs.existsSync(path.join(root, name, 'manifest.json'))) continue // not a finished backup folder: leave it
+    fs.rmSync(path.join(root, name), { recursive: true, force: true })
+    log(`  removed old backup ${name}`)
   }
 }
 
