@@ -67,8 +67,8 @@ export function cleanPhotoSettings(raw: unknown): PhotoSettings {
   const every = Number(x.everyDays), per = Number(x.perDay)
   if (!Number.isInteger(every) || every < 1 || every > 30) throw new Error('"Every … days" must be 1 to 30.')
   if (!Number.isInteger(per) || per < 10 || per > PER_DAY_MAX) throw new Error(`Photos a day must be 10 to ${PER_DAY_MAX}.`)
-  if (cleanGroups(x.groups).length > 10) throw new Error('Choose at most 10 groups.')
-  if ((s.auto || s.newArrivals) && s.groups.length === 0) throw new Error('Choose the WhatsApp groups first.')
+  if (cleanGroups(x.groups).length > 10) throw new Error('Choose at most 10 groups or numbers.')
+  if ((s.auto || s.newArrivals) && s.groups.length === 0) throw new Error('Choose the WhatsApp groups or numbers first.')
   if (s.auto && !hasPicks(s.autoPicks)) throw new Error('Tick what the automatic list sends.')
   return s
 }
@@ -179,7 +179,7 @@ export async function requestPhotoSend(db: Db, actor: Actor, rawPicks: unknown):
   const req: PhotoRequest = { id: new Date().toISOString(), picks, byName: actor.name }
   await db.transaction(async (tx) => {
     const s = normalizePhotoSettings((await tx.execute<{ value: unknown }>(sql`SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS}`)).rows[0]?.value)
-    if (s.groups.length === 0) throw new Error('Choose the WhatsApp groups first (Office PC below).')
+    if (s.groups.length === 0) throw new Error('Choose the WhatsApp groups or numbers first (Office PC below).')
     await put(tx, SETTING_PHOTOS_REQUEST, req, actor)
     await audit(tx, { actor, action: 'stock_photos.requested', entityType: 'app_setting', entityId: SETTING_PHOTOS_REQUEST, after: { ...req } })
   })

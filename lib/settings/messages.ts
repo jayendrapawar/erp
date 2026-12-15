@@ -12,7 +12,7 @@
 import { sql } from 'drizzle-orm'
 import type { Actor, Db, DbOrTx } from '@/lib/db/types'
 import { audit } from '@/lib/audit'
-import { cleanGroups, type WaGroup } from '@/lib/stock-photos/model'
+import { cleanGroups, isGroupId, type WaGroup } from '@/lib/stock-photos/model'
 
 export const SETTING_MESSAGES = 'messages.settings'
 export const SETTING_WA_STATUS = 'whatsapp.status'
@@ -97,7 +97,7 @@ export function cleanStatus(raw: unknown): Omit<WhatsAppStatus, 'at'> & { groups
   const qr = state === 'linking' ? String(x.qr ?? '').slice(0, 1000) : ''
   const linkRequestedAt = String(x.linkRequestedAt ?? '').slice(0, 40)
   // Groups only while connected (an older PC program sends none: the list stays empty).
-  const groups = state === 'connected' ? cleanGroups(x.groups) : []
+  const groups = state === 'connected' ? cleanGroups(x.groups).filter((g) => isGroupId(g.id)) : []
   return { state, phone, qr, linkRequestedAt, groups }
 }
 

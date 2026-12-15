@@ -136,16 +136,32 @@ export function pickMenu(items: StockPhotoItem[], p: PhotoPicks = ALL_PICKS): Pi
 
 // ── WhatsApp groups (the office PC reports the ones its number is in) ────────────
 
+/**
+ * Where the photos go: a WhatsApp group ("…@g.us", the shop number must be in it) or a person's chat
+ * by mobile ("91XXXXXXXXXX@s.whatsapp.net"; owner, 15 Dec 2026: "any group or phone no.").
+ */
 export interface WaGroup { id: string; name: string }
 
 const GROUP_ID = /^[\d-]{5,40}@g\.us$/
+const PERSON_ID = /^91[6-9]\d{9}@s\.whatsapp\.net$/
+
+export const isGroupId = (id: string) => GROUP_ID.test(id)
+
+/** A typed Indian mobile ("+91 96625 81704", "09662581704") as a chat to send to, or null. */
+export function phoneTarget(text: string): WaGroup | null {
+  let d = String(text ?? '').replace(/\D/g, '')
+  if (d.length === 12 && d.startsWith('91')) d = d.slice(2)
+  else if (d.length === 11 && d.startsWith('0')) d = d.slice(1)
+  if (!/^[6-9]\d{9}$/.test(d)) return null
+  return { id: `91${d}@s.whatsapp.net`, name: `+91 ${d.slice(0, 5)} ${d.slice(5)}` }
+}
 
 export function cleanGroups(v: unknown): WaGroup[] {
   if (!Array.isArray(v)) return []
   const out: WaGroup[] = []
   for (const g of v.slice(0, 300)) {
     const id = String((g as WaGroup)?.id ?? '').trim()
-    if (!GROUP_ID.test(id) || out.some((x) => x.id === id)) continue
+    if (!(GROUP_ID.test(id) || PERSON_ID.test(id)) || out.some((x) => x.id === id)) continue
     out.push({ id, name: String((g as WaGroup)?.name ?? '').trim().slice(0, 100) || id })
   }
   return out

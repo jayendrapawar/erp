@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  ALL_PICKS, NO_PICKS, cardLayout, cleanGroups, cleanPicks, isNewOrChanged, matchesPicks, pickMenu, picksText, sigOf, sortItems,
+  ALL_PICKS, NO_PICKS, cardLayout, cleanGroups, isGroupId, phoneTarget, cleanPicks, isNewOrChanged, matchesPicks, pickMenu, picksText, sigOf, sortItems,
   type StockPhotoItem,
 } from '../../lib/stock-photos/model'
 import { cleanPhotoSettings, normalizePhotoSettings, photoDue, photoDues } from '../../lib/stock-photos/settings'
@@ -114,4 +114,13 @@ test('what is due: Send now first, then the full list every N days, else new arr
   // A run keeps its id until it is finished.
   assert.equal(photoDue(s, runs(24, 4), null, now)?.id, photoDue(s, runs(24, 4), null, now + H)?.id)
   assert.equal(photoDue({ ...s, auto: false, newArrivals: false }, runs(null, null), null, now), null)
+})
+
+test('recipients: a group, or any Indian mobile typed in any way', () => {
+  assert.deepEqual(phoneTarget('9662581704'), { id: '919662581704@s.whatsapp.net', name: '+91 96625 81704' })
+  assert.equal(phoneTarget('+91 96625-81704')?.id, '919662581704@s.whatsapp.net')
+  assert.equal(phoneTarget('09662581704')?.id, '919662581704@s.whatsapp.net')
+  assert.equal(phoneTarget('0261 2345678'), null) // landline
+  assert.equal(phoneTarget('Retailers'), null)
+  assert.deepEqual(cleanGroups([{ id: '919662581704@s.whatsapp.net', name: '+91 96625 81704' }, { id: '120363042@g.us', name: 'R' }]).map((g) => isGroupId(g.id)), [false, true])
 })

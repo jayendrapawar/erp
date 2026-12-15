@@ -15,7 +15,7 @@ import { PageNav } from '@/components/page-nav'
 import { card, inputCls, n } from '@/components/reports/shared'
 import { useOnline } from '@/lib/use-online'
 import { cancelPhotosNowAction, getStockPhotos, savePhotoSettingsAction, sendPhotosNowAction, type StockPhotosData } from '@/app/actions/stock-photos'
-import { ALL_PICKS, SHOWS, hasPicks, pickItems, pickMenu, picksText, type Facet, type PhotoPicks, type StockPhotoItem } from '@/lib/stock-photos/model'
+import { ALL_PICKS, SHOWS, hasPicks, isGroupId, phoneTarget, pickItems, pickMenu, picksText, type Facet, type PhotoPicks, type StockPhotoItem } from '@/lib/stock-photos/model'
 import type { PhotoPanel, PhotoSettings } from '@/lib/stock-photos/settings'
 import { drawCard } from './draw-card'
 import { WhatsAppLinkPopup } from '@/components/whatsapp-link-popup'
@@ -311,14 +311,21 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
   if (!panel || !form) {
     return (
       <section className={`${card} space-y-1 p-3`}>
-        <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp groups</h2>
+        <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp</h2>
         <p className="text-sm text-muted-foreground">The office PC WhatsApp sender is not set up on this site yet, so photos can only be sent from a phone for now.</p>
       </section>
     )
   }
   const set = (p: Partial<PhotoSettings>) => setForm({ ...form, ...p })
   const q = groupQuery.trim().toLowerCase()
-  const matches = q ? panel.available.filter((g) => g.name.toLowerCase().includes(q) && !form.groups.some((x) => x.id === g.id)).slice(0, 8) : []
+  const chosenIds = new Set(form.groups.map((g) => g.id))
+  // A typed mobile number is offered as a chat of its own; group names are searched in what the PC reported.
+  const phone = phoneTarget(groupQuery)
+  const matches = [
+    ...(phone && !chosenIds.has(phone.id) ? [phone] : []),
+    ...(q ? panel.available.filter((g) => g.name.toLowerCase().includes(q) && !chosenIds.has(g.id)).slice(0, 8) : []),
+  ]
+  const add = (g: { id: string; name: string }) => { set({ groups: [...form.groups, g] }); setGroupQuery('') }
 
   async function run(what: string, fn: () => Promise<{ ok: boolean; error?: string }>, done: string) {
     setBusy(what)
@@ -336,7 +343,7 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
   return (
     <section className={`${card} space-y-3 p-3`}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp groups</h2>
+        <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp</h2>
         <p className="text-xs text-muted-foreground">
           WhatsApp on the office PC: {panel.connected
             ? <b className="text-emerald-600">connected</b>
@@ -347,29 +354,35 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
       {msg && <p role="status" className={`rounded-lg px-3 py-2 text-sm ${msg.ok ? 'border border-emerald-500/40 bg-emerald-500/10' : 'bg-destructive/15 text-destructive'}`}>{msg.text}</p>}
 
       <div className="space-y-1.5">
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Send to these groups</p>
+        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Send to these groups or numbers</p>
         <div className="flex flex-wrap gap-2">
           {form.groups.map((g) => (
             <span key={g.id} className="flex h-9 items-center gap-1.5 rounded-full border border-primary bg-primary/10 pl-3 pr-1 text-sm font-semibold">
+              <span className="text-xs font-normal text-muted-foreground">{isGroupId(g.id) ? 'Group' : 'Number'}</span>
               {g.name}
               <button type="button" aria-label={`Remove ${g.name}`} className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-muted" onClick={() => set({ groups: form.groups.filter((x) => x.id !== g.id) })}><X className="h-3.5 w-3.5" /></button>
             </span>
           ))}
           {form.groups.length === 0 && <span className="text-sm text-muted-foreground">None chosen yet.</span>}
         </div>
-        {panel.available.length === 0
-          ? <p className="text-sm text-muted-foreground">The office PC has not reported any groups. Add the shop&apos;s WhatsApp number to the retailer groups; they show here once the office PC is connected.</p>
-          : <div className="relative max-w-sm">
-              <input className={`${inputCls} w-full`} placeholder={`Find a group (${panel.available.length} on this number)…`} value={groupQuery} onChange={(e) => setGroupQuery(e.target.value)} />
-              {matches.length > 0 && (
-                <ul className="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border border-border bg-card shadow-lg">
-                  {matches.map((g) => (
-                    <li key={g.id}><button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => { set({ groups: [...form.groups, g] }); setGroupQuery('') }}>{g.name}</button></li>
-                  ))}
-                </ul>
-              )}
-              {q && matches.length === 0 && <p className="mt-1 text-xs text-muted-foreground">No group with that name.</p>}
-            </div>}
+        <div className="relative max-w-md">
+          <input className={`${inputCls} w-full`} inputMode="text" value={groupQuery} onChange={(e) => setGroupQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && matches[0]) { e.preventDefault(); add(matches[0]) } }}
+            placeholder={panel.available.length ? `Type a group name (${panel.available.length} on this number) or a mobile number…` : 'Type a mobile number…'} />
+          {matches.length > 0 && (
+            <ul className="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border border-border bg-card shadow-lg">
+              {matches.map((g) => (
+                <li key={g.id}>
+                  <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => add(g)}>
+                    <span className="w-14 shrink-0 text-xs text-muted-foreground">{isGroupId(g.id) ? 'Group' : 'Number'}</span>{g.name}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {q && matches.length === 0 && <p className="mt-1 text-xs text-muted-foreground">No group with that name on the shop&apos;s WhatsApp. For a person, type their 10-digit mobile number.</p>}
+          <p className="mt-1 text-xs text-muted-foreground">A group must have the shop&apos;s WhatsApp number in it. A number gets the photos in its own chat.</p>
+        </div>
       </div>
 
       <div className="space-y-2 rounded-lg border border-border p-2">
@@ -415,7 +428,7 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
               }, 'Sent to the office PC. It posts them to the groups in sending hours, a few seconds apart.')}>
               <Send className="h-4 w-4" />Send this choice to the groups now
             </button>}
-        {panel.settings.groups.length === 0 && !panel.request && <span className="text-xs text-muted-foreground">Choose and save the groups first.</span>}
+        {panel.settings.groups.length === 0 && !panel.request && <span className="text-xs text-muted-foreground">Choose and save the groups or numbers first.</span>}
       </div>
       {linkPopup && <WhatsAppLinkPopup what="The photos" onClose={() => { setLinkPopup(false); onChanged() }} />}
     </section>
