@@ -5,7 +5,7 @@
 // Division / article picker: one server call per pick (same 2 queries, filtered before totals);
 // clearing it shows the overall figures already loaded (no call).
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { use, useEffect, useMemo, useRef, useState } from 'react'
 import { getInventoryInsights } from '@/app/actions/inventory'
 import type { CutRow, InsightFilter, InsightVariant, InventoryInsights } from '@/lib/inventory/insights'
 import { groupByArticle, type GroupRow } from '@/lib/inventory/insight-groups'
@@ -20,15 +20,22 @@ type CutFilter = 'short' | 'missing' | 'half'
 type Picked = { division: string; article: string }
 const asFilter = (p: Picked): InsightFilter | null => (p.division || p.article ? p : null)
 
-export function OverviewTab({ onOpen }: { onOpen: (articleId: number) => void }) {
-  const [data, setData] = useState<InventoryInsights | null>(null)
+/** The Overview's placeholder while its figures load. */
+export function OverviewLoading() {
+  return <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">{Array.from({ length: 6 }, (_, i) => <div key={i} className="h-20 animate-pulse rounded-xl bg-muted" />)}</div>
+}
+
+export function OverviewTab({ onOpen, initial }: { onOpen: (articleId: number) => void; initial?: Promise<InventoryInsights | null> }) {
+  // Figures streamed with the page (app/inventory/page.tsx): no extra server call. null/absent = load here.
+  const first = initial ? use(initial) : null
+  const [data, setData] = useState<InventoryInsights | null>(first)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [section, setSection] = useState<Section>('movers')
   const [period, setPeriod] = useState<7 | 30 | 90>(30)
   const [cutFilter, setCutFilter] = useState<CutFilter>('short')
   const [filter, setFilter] = useState<Picked>({ division: '', article: '' })
-  const overall = useRef<InventoryInsights | null>(null) // unfiltered figures, shown again when the filter is cleared
+  const overall = useRef<InventoryInsights | null>(first) // unfiltered figures, shown again when the filter is cleared
   const seq = useRef(0)
 
   function load(f = filter, fresh = false) {
@@ -43,7 +50,7 @@ export function OverviewTab({ onOpen }: { onOpen: (articleId: number) => void })
       .catch(() => { if (seq.current === id) setError('Could not load the overview. Try again.') })
       .finally(() => { if (seq.current === id) setLoading(false) })
   }
-  useEffect(() => load(), [])
+  useEffect(() => { if (!first) load() }, [])
 
   function pick(next: typeof filter) {
     setFilter(next)
@@ -61,7 +68,7 @@ export function OverviewTab({ onOpen }: { onOpen: (articleId: number) => void })
     return (
       <div className="space-y-3">
         {error ? <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-900/20 dark:text-red-300">{error} <button onClick={() => load()} className="underline">Retry</button></p>
-          : <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">{Array.from({ length: 6 }, (_, i) => <div key={i} className="h-20 animate-pulse rounded-xl bg-muted" />)}</div>}
+          : <OverviewLoading />}
       </div>
     )
   }
