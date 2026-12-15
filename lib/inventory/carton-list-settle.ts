@@ -18,6 +18,11 @@ import {
 
 const NORM = (col: unknown) => sql`upper(regexp_replace(btrim(${col}), '\\s+', ' ', 'g'))`
 const J = (v: unknown) => JSON.stringify(v)
+/**
+ * A box's number from its key, leading zeros dropped: "box-serial:<n>" (Relaxo's file) or the serial at
+ * the end of a box QR ("box:A1…-0798600705"); last 10 digits, as huNumber (carton-list-read.ts).
+ */
+export const BOX_NO = (col: unknown) => sql`ltrim(right(CASE WHEN ${col} LIKE 'box-serial:%' THEN substr(${col}, 12) ELSE substring(${col} from '-([0-9]{6,})$') END, 10), '0')`
 
 export interface CartonInfo {
   receiptId: number
@@ -43,7 +48,7 @@ export interface Loaded {
 
 /** `parallel`: only with the pool (one connection runs one query at a time inside a transaction). */
 export async function loadAll(db: DbOrTx, only: string | null = null, parallel = false): Promise<Loaded> {
-  const filterBox = only ? sql`WHERE b."cartonKey" = ${only}` : sql``
+  const filterBox = only ? sql`WHERE cb."cartonKey" = ${only}` : sql``
   const filterCarton = only ? sql`c."dedupeKey" = ${only}` : sql`c."dedupeKey" IN (SELECT DISTINCT "cartonKey" FROM carton_boxes)`
   const boxesQuery = () =>
     db.execute<{
@@ -51,19 +56,33 @@ export async function loadAll(db: DbOrTx, only: string | null = null, parallel =
       fixCarton: number; fixScanned: number; fixUnscanned: number; fixSeq: number
       sku: number | null; scanned: boolean; received: boolean; sold: string | null; onDraft: boolean
     }>(sql`
+      -- Boxes match by their number (the serial at the end of the box QR, leading zeros dropped), so a
+      -- list from Relaxo's file ("box-serial:<n>") and one with QR text both find the scans and bills.
+      -- Each number set is read once and hash-joined (no per-box lookups).
+      WITH sc AS (SELECT DISTINCT ${BOX_NO(sql`e."dedupeKey"`)} AS n FROM scan_events e
+                  WHERE e.purpose = 'stocktake' AND e.status = 'active' AND e.resolution = 'resolved' AND e."dedupeKey" LIKE 'box:%'),
+           rc AS (SELECT DISTINCT ${BOX_NO(sql`r."dedupeKey"`)} AS n FROM carton_receipts r
+                  WHERE r.status = 'active' AND r."postedAt" IS NOT NULL AND r."dedupeKey" LIKE 'box:%'),
+           bs AS (SELECT ${BOX_NO(sql`s."dedupeKey"`)} AS n,
+                         (array_agg(s."stockSource" ORDER BY s.id) FILTER (WHERE s."postedAt" IS NOT NULL))[1] AS sold,
+                         bool_or(s."postedAt" IS NULL) AS draft
+                  FROM bill_scans s WHERE s.status = 'active' AND s."dedupeKey" LIKE 'box:%' GROUP BY 1),
+           b AS (SELECT cb.*, ${BOX_NO(sql`cb."boxKey"`)} AS n FROM carton_boxes cb ${filterBox})
       SELECT b.id, b."cartonKey", b."cartonRaw", b."boxRaw", b."articleCode", b."colourCode", b."sizeLabel",
              b."fixCarton", b."fixScanned", b."fixUnscanned", b."fixSeq",
              k.id AS sku,
-             EXISTS (SELECT 1 FROM scan_events e WHERE e.purpose = 'stocktake' AND e."dedupeKey" = b."boxKey" AND e.status = 'active' AND e.resolution = 'resolved') AS scanned,
-             EXISTS (SELECT 1 FROM carton_receipts r WHERE r."dedupeKey" = b."boxKey" AND r.status = 'active' AND r."postedAt" IS NOT NULL) AS received,
-             (SELECT s."stockSource" FROM bill_scans s WHERE s."dedupeKey" = b."boxKey" AND s.status = 'active' AND s."postedAt" IS NOT NULL LIMIT 1) AS sold,
-             EXISTS (SELECT 1 FROM bill_scans s WHERE s."dedupeKey" = b."boxKey" AND s.status = 'active' AND s."postedAt" IS NULL) AS "onDraft"
-      FROM carton_boxes b
+             sc.n IS NOT NULL AS scanned,
+             rc.n IS NOT NULL AS received,
+             bs.sold AS sold,
+             coalesce(bs.draft, false) AS "onDraft"
+      FROM b
+      LEFT JOIN sc ON sc.n = b.n
+      LEFT JOIN rc ON rc.n = b.n
+      LEFT JOIN bs ON bs.n = b.n
       LEFT JOIN LATERAL (
         SELECT s.id FROM articles a JOIN article_sizes s ON s."articleId" = a.id AND s."sizeLabel" = b."sizeLabel" AND s.active
         WHERE ${NORM(sql`a."artCode"`)} = b."articleCode" AND ${NORM(sql`a."colorCode"`)} = b."colourCode" AND a.active
         ORDER BY s.id LIMIT 1) k ON TRUE
-      ${filterBox}
       ORDER BY b."cartonKey", b.id`)
   const cartonsQuery = () =>
     db.execute<{
@@ -191,6 +210,9 @@ export async function settleFixes(tx: Tx, actor: Actor, only: string | null, rea
 
 /** The carton a box label is listed in by Relaxo, or null. Uses the unique index on "boxKey". */
 export async function listedCarton(db: DbOrTx, boxKey: string): Promise<{ id: number; cartonKey: string; cartonRaw: string } | null> {
-  const r = await db.execute<{ id: number; cartonKey: string; cartonRaw: string }>(sql`SELECT id, "cartonKey", "cartonRaw" FROM carton_boxes WHERE "boxKey" = ${boxKey} LIMIT 1`)
+  // By the QR key, or by the box's number when the list came from Relaxo's file (both use the unique index).
+  const n = (boxKey.match(/-(\d{6,})$/)?.[1] ?? '').slice(-10).replace(/^0+(?=\d)/, '')
+  const r = await db.execute<{ id: number; cartonKey: string; cartonRaw: string }>(sql`
+    SELECT id, "cartonKey", "cartonRaw" FROM carton_boxes WHERE "boxKey" = ${boxKey} OR "boxKey" = ${`box-serial:${n || '-'}`} LIMIT 1`)
   return r.rows[0] ? { ...r.rows[0], id: Number(r.rows[0].id) } : null
 }
