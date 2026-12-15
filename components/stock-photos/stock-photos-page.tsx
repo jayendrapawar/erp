@@ -9,12 +9,12 @@
 
 import Link from 'next/link'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowLeft, Check, CheckCircle2, Download, Loader2, MonitorSmartphone, RefreshCw, Send, Share2, WifiOff, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, Check, CheckCircle2, Circle, Clock, Download, Loader2, MonitorSmartphone, RefreshCw, Send, Share2, WifiOff, X } from 'lucide-react'
 import { PageHeader } from '@/app/orders/_components/shared'
 import { PageNav } from '@/components/page-nav'
 import { card, inputCls, n } from '@/components/reports/shared'
 import { useOnline } from '@/lib/use-online'
-import { cancelPhotosNowAction, getStockPhotos, savePhotoSettingsAction, sendPhotosNowAction, type StockPhotosData } from '@/app/actions/stock-photos'
+import { cancelPhotosNowAction, getPhotoPanelAction, getStockPhotos, savePhotoSettingsAction, sendPhotosNowAction, type StockPhotosData } from '@/app/actions/stock-photos'
 import { ALL_PICKS, SHOWS, hasPicks, isGroupId, phoneTarget, pickItems, pickMenu, picksText, type Facet, type PhotoPicks, type StockPhotoItem } from '@/lib/stock-photos/model'
 import type { PhotoPanel, PhotoSettings } from '@/lib/stock-photos/settings'
 import { drawCard } from './draw-card'
@@ -163,7 +163,7 @@ export function StockPhotosPage({ canGroups }: { canGroups: boolean }) {
 
           <div id="send" className="scroll-mt-16 space-y-4">
             <PhoneSend key={`${version}:${JSON.stringify(picks)}`} items={chosen} picksLabel={picksText(picks)} />
-            {canGroups && <OfficePanel panel={data.panel} picks={picks} onChanged={load} />}
+            {canGroups && <OfficePanel initial={data.panel} picks={picks} countOf={(p) => pickItems(items, p).length} />}
           </div>
 
           {candidates.length > 0 && (
@@ -307,14 +307,33 @@ function PhoneSend({ items, picksLabel }: { items: StockPhotoItem[]; picksLabel:
 
 // ── the office PC: post to the WhatsApp groups by itself ─────────────────────────
 
-function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; picks: PhotoPicks; onChanged: () => void }) {
+function OfficePanel({ initial, picks, countOf }: { initial: PhotoPanel | null; picks: PhotoPicks; countOf: (p: PhotoPicks) => number }) {
+  // The status is refreshed on its own (1 small query), never the whole photo list.
+  const [panel, setPanel] = useState<PhotoPanel | null>(initial)
+  useEffect(() => { setPanel(initial) }, [initial])
+  const refresh = useCallback(async () => {
+    try { const r = await getPhotoPanelAction(); if (r.ok) setPanel(r.panel) } catch { /* offline: keep what is shown */ }
+  }, [])
+  const onChanged = () => { void refresh() }
+  // While a "Send now" is on its way: look again every 20 s (page on screen only, for 10 minutes)
+  // and whenever the page comes back on screen. Nothing runs when nothing is waiting.
+  const waitingId = panel?.request?.id ?? null
+  useEffect(() => {
+    if (!waitingId) return
+    const until = Date.now() + 10 * 60_000
+    const tick = () => { if (document.visibilityState === 'visible' && Date.now() < until) void refresh() }
+    const t = setInterval(tick, 20_000)
+    const onShow = () => { if (document.visibilityState === 'visible') void refresh() }
+    document.addEventListener('visibilitychange', onShow)
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', onShow) }
+  }, [waitingId, refresh])
   const [form, setForm] = useState<PhotoSettings | null>(panel?.settings ?? null)
   const [busy, setBusy] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [groupQuery, setGroupQuery] = useState('')
   // The office WhatsApp is logged out: its QR pops up (owner, 15 Dec 2026) on "Send now", or from the status.
   const [linkPopup, setLinkPopup] = useState(false)
-  useEffect(() => { setForm(panel?.settings ?? null) }, [panel])
+  useEffect(() => { setForm(panel?.settings ?? null) }, [panel?.settings])
 
   if (!panel || !form) {
     return (
@@ -340,7 +359,7 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
     setMsg(null)
     try {
       const r = await fn()
-      if (r.ok) { setMsg({ ok: true, text: done }); onChanged() } else setMsg({ ok: false, text: r.error ?? 'Not saved.' })
+      if (r.ok) { setMsg(done ? { ok: true, text: done } : null); onChanged() } else setMsg({ ok: false, text: r.error ?? 'Not saved.' })
     } catch {
       setMsg({ ok: false, text: 'Not saved. Check the connection.' })
     } finally {
@@ -356,9 +375,16 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
           WhatsApp on the office PC: {panel.connected
             ? <b className="text-emerald-600">connected</b>
             : <button type="button" onClick={() => setLinkPopup(true)} className="font-bold text-amber-600 underline underline-offset-2">not connected — link it</button>}
+          {panel.heardAt ? ` (as of ${when(panel.heardAt)})` : ''}
           {' · '}last full list {when(panel.runs.fullAt)} · last new arrivals {when(panel.runs.newAt)}
         </p>
       </div>
+      {!panel.live && (
+        <p className="flex items-start gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <span><b>This is the test site.</b> The office PC sends only what is asked on the live site (shayona-footwear.vercel.app), so nothing pressed here goes to WhatsApp.</span>
+        </p>
+      )}
       {msg && <p role="status" className={`rounded-lg px-3 py-2 text-sm ${msg.ok ? 'border border-emerald-500/40 bg-emerald-500/10' : 'bg-destructive/15 text-destructive'}`}>{msg.text}</p>}
 
       <div className="space-y-1.5">
@@ -417,29 +443,114 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
           <span>photos a day (each group counts); the rest go the next day.</span>
         </label>
         <button type="button" className={primary} disabled={busy != null}
-          onClick={() => void run('save', () => savePhotoSettingsAction(form), 'Saved. The office PC follows it from its next look.')}>
+          onClick={() => void run('save', () => savePhotoSettingsAction(form), panel.live ? 'Saved. The office PC follows it from its next look.' : 'Saved on the test site only: the office PC does not read it.')}>
           {busy === 'save' ? 'Saving…' : 'Save'}
         </button>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        {panel.request
-          ? <>
-              <p className="text-sm">Waiting for the office PC: <b>{picksText(panel.request.picks)}</b> (asked by {panel.request.byName} {when(panel.request.id)}).</p>
-              <button type="button" className={btn} disabled={busy != null} onClick={() => void run('cancel', cancelPhotosNowAction, 'Taken back.')}>Take back</button>
-            </>
-          : <button type="button" className={btn} disabled={busy != null || !hasPicks(picks) || panel.settings.groups.length === 0}
-              onClick={() => void run('now', async () => {
-                const r = await sendPhotosNowAction(picks)
-                if (r.ok && !panel.connected) setLinkPopup(true)
-                return r
-              }, 'Sent to the office PC. It posts them to the groups in sending hours, a few seconds apart.')}>
-              <Send className="h-4 w-4" />Send this choice to the groups now
-            </button>}
-        {panel.settings.groups.length === 0 && !panel.request && <span className="text-xs text-muted-foreground">Choose and save the groups or numbers first.</span>}
-      </div>
+      <SendStatus panel={panel} picks={picks} countOf={countOf} busy={busy}
+        onSend={() => void run('now', async () => {
+          const r = await sendPhotosNowAction(picks)
+          if (r.ok && !panel.connected) setLinkPopup(true)
+          return r
+        }, '')}
+        onCancel={() => void run('cancel', cancelPhotosNowAction, 'Taken back. Nothing more will be sent for it.')}
+        onLink={() => setLinkPopup(true)}
+        onCheck={() => void refresh()} />
       {linkPopup && <WhatsAppLinkPopup what="The photos" onClose={() => { setLinkPopup(false); onChanged() }} />}
     </section>
+  )
+}
+
+// ── "Send now" and what became of it ─────────────────────────────────────────────
+
+const timeOnly = (iso: string) => new Date(iso).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' })
+const hourText = (h: number) => `${h}:00`
+/** The hour now in India (sending hours are India time). */
+const indiaHour = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', hourCycle: 'h23' }).format(new Date()))
+const KIND_TEXT = { manual: 'Send now', full: 'automatic full list', new: 'new arrivals' } as const
+
+type StepState = 'done' | 'busy' | 'wait' | 'bad' | 'todo'
+function Step({ state, title, children }: { state: StepState; title: string; children?: React.ReactNode }) {
+  const icon = {
+    done: <CheckCircle2 className="h-5 w-5 text-emerald-600" />,
+    busy: <Loader2 className="h-5 w-5 animate-spin text-primary" />,
+    wait: <Clock className="h-5 w-5 text-amber-600" />,
+    bad: <AlertTriangle className="h-5 w-5 text-destructive" />,
+    todo: <Circle className="h-5 w-5 text-muted-foreground/50" />,
+  }[state]
+  return (
+    <li className="flex gap-2.5">
+      <span className="mt-0.5 shrink-0">{icon}</span>
+      <div className="min-w-0">
+        <p className={`text-sm font-semibold ${state === 'todo' ? 'text-muted-foreground' : ''}`}>{title}</p>
+        {children && <div className="text-sm text-muted-foreground">{children}</div>}
+      </div>
+    </li>
+  )
+}
+
+/**
+ * Says plainly whether photos went (owner, 15 Dec 2026: "I don't know if photos sent or not"):
+ * a waiting "Send now" as 3 steps (asked → office PC sending → sent), else the last finished run.
+ */
+function SendStatus({ panel, picks, countOf, busy, onSend, onCancel, onLink, onCheck }: {
+  panel: PhotoPanel; picks: PhotoPicks; countOf: (p: PhotoPicks) => number; busy: string | null
+  onSend: () => void; onCancel: () => void; onLink: () => void; onCheck: () => void
+}) {
+  const { request: req, last, hours } = panel
+  const to = panel.settings.groups.map((g) => g.name).join(', ')
+  const h = indiaHour()
+  const inHours = h >= hours.from && h < hours.to
+  const later = h < hours.from ? `today at ${hourText(hours.from)}` : `tomorrow at ${hourText(hours.from)}`
+
+  if (req) {
+    const n = countOf(req.picks)
+    let step2: React.ReactNode
+    if (req.pickedAt) {
+      step2 = <Step state="busy" title={`The office PC is sending them (since ${timeOnly(req.pickedAt)})`}>One photo every few seconds, so {n} photo{n === 1 ? '' : 's'} take about {Math.max(1, Math.round((n * panel.settings.groups.length * 8) / 60))} min. They appear in WhatsApp one by one.</Step>
+    } else if (!panel.live) {
+      step2 = <Step state="bad" title="Will not be sent: this is the test site">The office PC reads only the live site. Take this back and press Send on shayona-footwear.vercel.app.</Step>
+    } else if (!panel.connected) {
+      step2 = <Step state="bad" title="The office PC's WhatsApp is not connected"><button type="button" onClick={onLink} className="font-semibold text-primary underline underline-offset-2">Link it</button>; the photos go as soon as it is connected{inHours ? '' : ` and it is sending hours (${hourText(hours.from)}–${hourText(hours.to)})`}.</Step>
+    } else if (!inHours) {
+      step2 = <Step state="wait" title={`Waiting for sending hours: starts ${later}`}>The office PC sends only between {hourText(hours.from)} and {hourText(hours.to)} (Master → Settings). Nothing has gone yet.</Step>
+    } else {
+      step2 = <Step state="wait" title="Waiting for the office PC to start">Usually within a minute. If nothing changes in 5 minutes, check that the office PC is on and the sender window is open.</Step>
+    }
+    return (
+      <div className="space-y-3 rounded-lg border-2 border-primary/40 bg-primary/5 p-3">
+        <ol className="space-y-3">
+          <Step state="done" title={`Asked at ${timeOnly(req.id)} by ${req.byName || 'someone'}`}>{n} photo{n === 1 ? '' : 's'} ({picksText(req.picks)}) to {to || 'no one chosen'}</Step>
+          {step2}
+          <Step state="todo" title="Sent">Shows here, with the time, when every photo has gone.</Step>
+        </ol>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={btn} onClick={onCheck}><RefreshCw className="h-4 w-4" />Check again</button>
+          {!req.pickedAt && <button type="button" className={btn} disabled={busy != null} onClick={onCancel}>{busy === 'cancel' ? 'Taking back…' : 'Take back'}</button>}
+        </div>
+      </div>
+    )
+  }
+
+  const n = countOf(picks)
+  const noGroups = panel.settings.groups.length === 0
+  return (
+    <div className="space-y-3">
+      {last
+        ? <p className="flex items-start gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+            <span><b>Last sent {when(last.at)}:</b> {last.photos} photo{last.photos === 1 ? '' : 's'} to {last.groups.join(', ') || '—'} ({KIND_TEXT[last.kind]}{last.byName ? `, asked by ${last.byName}` : ''}).</span>
+          </p>
+        : <p className="text-sm text-muted-foreground">Nothing has been sent from the office PC{panel.live ? '' : ' on this test site'} yet.</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={primary} disabled={busy != null || n === 0 || !hasPicks(picks) || noGroups} onClick={onSend}>
+          <Send className="h-4 w-4" />{busy === 'now' ? 'Asking…' : `Send ${n} photo${n === 1 ? '' : 's'} to ${noGroups ? 'the groups' : to} now`}
+        </button>
+        {noGroups && <span className="text-xs text-muted-foreground">Choose and save the groups or numbers first.</span>}
+        {!noGroups && !inHours && <span className="text-xs text-muted-foreground">Outside sending hours ({hourText(hours.from)}–{hourText(hours.to)}): they will go {later}.</span>}
+      </div>
+    </div>
   )
 }
 

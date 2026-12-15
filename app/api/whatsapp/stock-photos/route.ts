@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { db, withDbRetry } from '@/lib/db'
 import { noStore, senderDenied } from '@/lib/payments/whatsapp-route'
-import { finishPhotoRun, photoRun } from '@/lib/stock-photos/settings'
+import { finishPhotoRun, markPhotoRequestPicked, photoRun } from '@/lib/stock-photos/settings'
 import type { SentSig } from '@/lib/stock-photos/model'
 
 // The office PC's stock photos for the WhatsApp groups (owner, 15 Dec 2026; lib/stock-photos/settings.ts).
@@ -22,6 +22,8 @@ export async function GET(req: Request) {
   try {
     const run = await withDbRetry(() => photoRun(db, id))
     if (!run) return NextResponse.json({ error: 'This run is no longer due.' }, { status: 410, headers: noStore })
+    // The screen then says "the office PC is sending them" (a no-op on a resumed run).
+    if (run.kind === 'manual') await markPhotoRequestPicked(db, run.id).catch((e) => console.error('[whatsapp] stock photos picked', e))
     return NextResponse.json(run, { headers: noStore })
   } catch (e) {
     console.error('[whatsapp] stock photos', e)
