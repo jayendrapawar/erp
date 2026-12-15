@@ -4,7 +4,10 @@ import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
 import { createHarness, harnessEnabled, type Harness } from './_harness'
 import { checkStocktakeCarton, countStocktakeCarton, recentStocktakeCartons, undoStocktakeCarton } from '../../lib/inventory/stocktake-carton'
-import { recordBoxScan } from '../../lib/inventory/scan-service'
+import { recordBoxScan, resolvePendingScans } from '../../lib/inventory/scan-service'
+import { ensureOpenStocktake, sessionFeed, sessionTotals } from '../../lib/inventory/stocktake-sessions'
+import { listMissingArticles } from '../../lib/catalog/missing-articles'
+import { applyArticleUpload, planArticleUpload } from '../../lib/catalog/article-upload'
 import { receiveCarton, saveBill } from '../../lib/purchases/store'
 import type { ParsedBill } from '../../lib/purchases/relaxo-bill'
 import type { Actor } from '../../lib/db/types'
@@ -13,8 +16,15 @@ import type { Actor } from '../../lib/db/types'
 const CARTON_1 = 'PUG105GBRBR0610A339.500109202610101000000011'
 const CARTON_2 = 'PUG105GBRBR0610A339.500109202610101000000012'
 const CARTON_3 = 'PUG105GBRBR0610A339.500109202610101000000013'
+const CARTON_4 = 'PUG105GBRBR0610A339.500109202610101000000014'
+const CARTON_5 = 'PUG105GBRBR0610A339.500109202610101000000015'
 const CARTON_SINGLE = 'SF0192GGFSL0007A199.000109202610101000000021'
+const CARTON_NEW_COLOUR = 'PUG105GMYHN0610A339.500109202610101000000041'
 const CARTON_UNKNOWN = 'PXZ999GBKBK0610A299.000109202610101000000031'
+const CARTON_WAIT = 'PXZ998GBKBK0610A299.000109202610101000000032'
+const CARTON_WAIT_UNDO = 'PXZ998GBKBK0610A299.000109202610101000000033'
+const CARTON_WAIT_UPLOAD = 'SX0997GNBGB0610A999.000109202610101000000061'
+const CARTON_NEW_SIZE = 'PUG105GBRBR0611A339.500109202610101000000051'
 const BOX_7 = 'A1PUG105G-BRBR0007-0726R10MA0-339.50-1010-Z76BB-1006101799'
 
 const bill: ParsedBill = {
@@ -62,11 +72,11 @@ describe('stocktake cartons (integration)', { skip: !harnessEnabled() && 'set TE
     assert.equal(Number((await h.db.execute<{ n: number }>(sql`SELECT count(*)::int n FROM carton_receipts`)).rows[0].n), 0)
   })
 
-  test('box labels and unknown articles are refused', async () => {
+  test('box labels are refused; an unknown article is asked as a waiting carton', async () => {
     const box = await checkStocktakeCarton(h.db, BOX_7)
     assert.ok(box.status === 'rejected' && /box label/.test(box.message))
     const unknown = await checkStocktakeCarton(h.db, CARTON_UNKNOWN)
-    assert.ok(unknown.status === 'rejected' && /not in the article master/.test(unknown.message))
+    assert.ok(unknown.status === 'confirm' && unknown.newArticle === null && /not in the article master yet/.test(unknown.waitFor ?? ''))
   })
 
   test('counting posts carton stock per size; the same label cannot be counted or received again; a retry replays', async () => {
@@ -98,16 +108,14 @@ describe('stocktake cartons (integration)', { skip: !harnessEnabled() && 'set TE
     assert.equal(recent[0].sizes.length, 5)
   })
 
-  test('a box scanned from a counted carton moves carton → scanned (no double count); undo is then refused', async () => {
+  // Owner, 9 Dec 2026: the app cannot tell whether a box came out of a counted carton or off the
+  // shelf, so a box scan never takes a pair off carton stock.
+  test('a box scan adds a pair and leaves counted carton stock alone', async () => {
     const before7 = await bal('PUG105G', '7', 'carton')
     const s = await recordBoxScan(h.db, wh, { clientEventId: randomUUID(), rawInput: BOX_7 })
     assert.equal(s.status, 'saved')
-    assert.equal(await bal('PUG105G', '7', 'carton'), before7 - 1)
+    assert.equal(await bal('PUG105G', '7', 'carton'), before7)
     assert.equal(await bal('PUG105G', '7', 'scanned'), 1)
-    const [first] = await recentStocktakeCartons(h.db, 'u-wh')
-    // Carton stock of size 7 is now 5 < 6: the carton cannot be taken back out.
-    const u = await undoStocktakeCarton(h.db, wh, { receiptId: first.id, reason: 'wrong carton', canVoidAny: false })
-    assert.ok(!u.ok && /already scanned or billed/.test(u.message))
   })
 
   test('undo: own carton reverses its stock; someone else needs scan.void.any', async () => {
@@ -132,6 +140,7 @@ describe('stocktake cartons (integration)', { skip: !harnessEnabled() && 'set TE
     assert.equal(c.invoicePairs, 30)
     assert.ok(c.warnings.some((w) => /open bill 0520777777\/1062/.test(w)))
     assert.equal(c.proposal?.id, gentsId) // the 20-pair Ladies one does not match the invoice's 30
+    assert.deepEqual(c.options.map((o) => o.id), [gentsId]) // …and is not offered (owner, 7 Dec 2026)
 
     const wrong = await count(CARTON_3, { newAssortment: { segment: 'Gents', sizes: [{ size: '6', pairs: 10 }, { size: '7', pairs: 10 }] } })
     assert.ok(wrong.status === 'rejected' && /30 pairs/.test(wrong.message))
@@ -147,5 +156,140 @@ describe('stocktake cartons (integration)', { skip: !harnessEnabled() && 'set TE
     assert.equal(await bal('SF0192G', '7', 'carton'), 24)
     const outside = await count(CARTON_SINGLE.replace(/21$/, '22'), { newAssortment: { segment: '', sizes: [{ size: '8', pairs: 24 }] } })
     assert.ok(outside.status === 'rejected' && /Only sizes 7/.test(outside.message))
+  })
+
+  test('the assortment used last time for the article + range is suggested next (owner, 7 Dec 2026)', async () => {
+    // The typed PUG105G-only one (counted last) ranks above the generic Gents one…
+    const first = await checkStocktakeCarton(h.db, CARTON_4)
+    assert.ok(first.status === 'confirm' && first.proposal && first.proposal.id !== gentsId)
+    // …until the worker counts a carton with Gents: from then on Gents is suggested.
+    assert.equal((await count(CARTON_4, { assortmentId: gentsId })).status, 'counted')
+    const next = await checkStocktakeCarton(h.db, CARTON_5)
+    assert.ok(next.status === 'confirm')
+    if (next.status !== 'confirm') return
+    assert.equal(next.proposal?.id, gentsId)
+    assert.equal(next.lastUsedId, gentsId)
+  })
+
+  test('article not in the master: an admin adds it with the segment from the code (owner, 7 Dec 2026)', async () => {
+    const c = await checkStocktakeCarton(h.db, CARTON_UNKNOWN, { canAddArticle: true })
+    assert.ok(c.status === 'confirm')
+    if (c.status !== 'confirm') return
+    assert.deepEqual(c.newArticle, { codeKnown: false, name: null, segment: 'Gents', segmentFromCode: true, pendingColours: [] })
+    assert.equal(c.division, 'Flite PU')
+    assert.equal(c.proposal?.id, gentsId) // ranked for Gents (from the G)
+    assert.deepEqual(c.missingSizes, [])
+    const missingName = await countStocktakeCarton(h.db, wh, { rawInput: CARTON_UNKNOWN, clientEventId: randomUUID(), canAddArticle: true, answer: { assortmentId: gentsId, newArticle: { colour: 'Black' } } })
+    assert.ok(missingName.status === 'rejected' && /article name/.test(missingName.message))
+    const r = await countStocktakeCarton(h.db, wh, { rawInput: CARTON_UNKNOWN, clientEventId: randomUUID(), canAddArticle: true, answer: { assortmentId: gentsId, newArticle: { colour: 'Black', name: 'pxz-999', segment: 'Gents' } } })
+    assert.ok(r.status === 'counted' && r.articleAdded && r.pairs === 30, JSON.stringify(r))
+    const art = (await h.db.execute<{ artName: string; segment: string; division: string; sizes: string }>(sql`
+      SELECT a."artName", a.segment, a.division, (SELECT string_agg(s."sizeLabel", ',' ORDER BY s."sortOrder") FROM article_sizes s WHERE s."articleId" = a.id AND s.active) AS sizes
+        FROM articles a WHERE a."artCode" = 'PXZ999G' AND a."colorCode" = 'BKBK'`)).rows
+    assert.deepEqual(art, [{ artName: 'PXZ-999', segment: 'Gents', division: 'Flite PU', sizes: '6,7,8,9,10' }])
+    assert.equal(await bal('PXZ999G', '8', 'carton'), 6)
+  })
+
+  test('a colour of the article without a colour code: the admin picks it and it gets the carton\'s colour code', async () => {
+    const p = await h.db.execute<{ id: number }>(sql`INSERT INTO articles ("artName","artCode",color,"colorCode",division,segment) VALUES ('PUG-105', 'PUG105G', 'Mallard Grey Honey', '', 'Flite PU', 'Gents') RETURNING id`)
+    const pid = Number(p.rows[0].id)
+    await h.db.execute(sql`INSERT INTO article_sizes ("articleId","sizeLabel","sortOrder") VALUES (${pid}, '7', 7), (${pid}, '8', 8)`)
+    const c = await checkStocktakeCarton(h.db, CARTON_NEW_COLOUR, { canAddArticle: true })
+    assert.ok(c.status === 'confirm' && c.newArticle)
+    if (c.status !== 'confirm' || !c.newArticle) return
+    assert.equal(c.newArticle.codeKnown, true)
+    assert.deepEqual(c.newArticle.pendingColours, [{ id: pid, color: 'Mallard Grey Honey' }])
+    const typedSame = await countStocktakeCarton(h.db, wh, { rawInput: CARTON_NEW_COLOUR, clientEventId: randomUUID(), canAddArticle: true, answer: { assortmentId: gentsId, newArticle: { colour: 'mallard grey honey' } } })
+    assert.ok(typedSame.status === 'rejected' && /choose it in the list/.test(typedSame.message))
+    const r = await countStocktakeCarton(h.db, wh, { rawInput: CARTON_NEW_COLOUR, clientEventId: randomUUID(), canAddArticle: true, answer: { assortmentId: gentsId, newArticle: { pendingId: pid } } })
+    assert.ok(r.status === 'counted' && r.articleAdded, JSON.stringify(r))
+    const row = (await h.db.execute<{ colorCode: string; sizes: string }>(sql`
+      SELECT a."colorCode", (SELECT string_agg(s."sizeLabel", ',' ORDER BY s."sortOrder") FROM article_sizes s WHERE s."articleId" = a.id AND s.active) AS sizes FROM articles a WHERE a.id = ${pid}`)).rows[0]
+    assert.deepEqual(row, { colorCode: 'MYHN', sizes: '6,7,8,9,10' })
+  })
+
+  test('article not in the master, no permission: counted as waiting; its pairs go into stock when the article is added (owner, 9 Dec 2026)', async () => {
+    const sessionId = (await ensureOpenStocktake(h.db, wh)).id
+    const c = await checkStocktakeCarton(h.db, CARTON_WAIT)
+    assert.ok(c.status === 'confirm')
+    if (c.status !== 'confirm') return
+    assert.equal(c.newArticle, null)
+    assert.match(c.waitFor ?? '', /PXZ998G BKBK is not in the article master yet/)
+    assert.equal(c.proposal?.id, gentsId) // Flite PU from the P, Gents from the G
+    const id = randomUUID()
+    const r = await countStocktakeCarton(h.db, wh, { rawInput: CARTON_WAIT, clientEventId: id, sessionId, answer: { assortmentId: gentsId, newArticle: { colour: 'Black', name: 'X', segment: 'Gents' } } })
+    assert.ok(r.status === 'counted' && r.waiting === true && r.pairs === 30 && !r.articleAdded, JSON.stringify(r))
+    // Not added to the master (no permission), nothing in stock, the label is held.
+    assert.equal(Number((await h.db.execute<{ n: number }>(sql`SELECT count(*)::int n FROM articles WHERE "artCode" = 'PXZ998G'`)).rows[0].n), 0)
+    const row = (await h.db.execute<{ postedAt: string | null; waitingSizes: unknown }>(sql`SELECT "postedAt", "waitingSizes" FROM carton_receipts WHERE "clientEventId" = ${id}::uuid`)).rows[0]
+    assert.equal(row.postedAt, null)
+    assert.equal((row.waitingSizes as Array<{ pairs: number }>).length, 5)
+    const replay = await countStocktakeCarton(h.db, wh, { rawInput: CARTON_WAIT, clientEventId: id, sessionId, answer: { assortmentId: gentsId } })
+    assert.ok(replay.status === 'counted' && replay.replay && replay.waiting && replay.pairs === 30 && replay.sizes.length === 5)
+    const again = await checkStocktakeCarton(h.db, CARTON_WAIT)
+    assert.ok(again.status === 'duplicate' && /go into stock when the article is added/.test(again.message))
+
+    // Shown as counted + "not in master" on the Stocktake screen, and in Missing articles.
+    const t = (await sessionTotals(h.db, [sessionId], 'u-wh')).get(sessionId)!
+    assert.equal(t.cartons, 1); assert.equal(t.cartonPairs, 30); assert.equal(t.missing, 30); assert.equal(t.myPairs, 30)
+    const feed = await sessionFeed(h.db, 'u-wh', sessionId)
+    assert.ok(feed.some((f) => f.type === 'carton' && f.resolution === 'missing_article' && f.pairs === 30 && /6×6/.test(f.detail ?? '')))
+    const recent = (await recentStocktakeCartons(h.db, 'u-wh')).find((x) => x.label.startsWith('PXZ998G'))
+    assert.ok(recent && recent.waiting && recent.pairs === 30 && recent.sizes.length === 5)
+    const missing = (await listMissingArticles(h.db)).find((m) => m.artCode === 'PXZ998G')
+    assert.ok(missing && missing.kind === 'missing_article' && missing.cartonCount === 1 && missing.boxCount === 30 && missing.scanCount === 0 && missing.rawQr === '', JSON.stringify(missing))
+
+    // A second waiting carton, undone before the article is added: never posted.
+    const u = await count(CARTON_WAIT_UNDO, { assortmentId: gentsId })
+    assert.ok(u.status === 'counted' && u.waiting)
+    if (u.status !== 'counted') return
+    assert.deepEqual(await undoStocktakeCarton(h.db, wh, { receiptId: u.receiptId, reason: 'wrong carton', canVoidAny: false }), { ok: true })
+
+    // The admin adds the article (sizes 6–9 only): the carton keeps waiting for size 10.
+    const a = await h.db.execute<{ id: number }>(sql`INSERT INTO articles ("artName","artCode",color,"colorCode",division,segment) VALUES ('PXZ-998', 'PXZ998G', 'Black', 'BKBK', 'Flite PU', 'Gents') RETURNING id`)
+    const aid = Number(a.rows[0].id)
+    await h.db.execute(sql`INSERT INTO article_sizes ("articleId","sizeLabel","sortOrder") SELECT ${aid}, x::text, x FROM generate_series(6, 9) x`)
+    assert.equal((await resolvePendingScans(h.db, wh, 'PXZ998G', 'BKBK')).cartonsPosted, 0)
+    assert.equal(await bal('PXZ998G', '8', 'carton'), 0)
+    // Size 10 added: posted once, with the pairs counted at the stocktake.
+    await h.db.execute(sql`INSERT INTO article_sizes ("articleId","sizeLabel","sortOrder") VALUES (${aid}, '10', 10)`)
+    assert.equal((await resolvePendingScans(h.db, wh, 'pxz998g', 'bkbk')).cartonsPosted, 1)
+    assert.equal((await resolvePendingScans(h.db, wh, 'PXZ998G', 'BKBK')).cartonsPosted, 0)
+    for (const size of ['6', '7', '8', '9', '10']) assert.equal(await bal('PXZ998G', size, 'carton'), 6)
+    const t2 = (await sessionTotals(h.db, [sessionId])).get(sessionId)!
+    assert.equal(t2.cartonPairs, 30); assert.equal(t2.missing, 0)
+    assert.equal((await listMissingArticles(h.db)).some((m) => m.artCode === 'PXZ998G'), false)
+    const posted = (await recentStocktakeCartons(h.db, 'u-wh')).find((x) => x.label.startsWith('PXZ998G'))
+    assert.ok(posted && !posted.waiting && posted.pairs === 30 && posted.sizes.length === 5)
+    // And it can be undone like any counted carton.
+    if (r.status !== 'counted') return
+    assert.deepEqual(await undoStocktakeCarton(h.db, wh, { receiptId: r.receiptId, reason: 'test', canVoidAny: true }), { ok: true })
+    assert.equal(await bal('PXZ998G', '8', 'carton'), 0)
+  })
+
+  test('a size not in the master: the carton waits for the size, then is posted when it is added', async () => {
+    const c = await checkStocktakeCarton(h.db, CARTON_NEW_SIZE)
+    assert.ok(c.status === 'confirm' && c.newArticle === null)
+    if (c.status !== 'confirm') return
+    assert.deepEqual(c.missingSizes, ['11'])
+    assert.match(c.waitFor ?? '', /Size 11 of PUG105G BRBR is not in the article master yet/)
+    const sizes = ['6', '7', '8', '9', '10', '11'].map((size) => ({ size, pairs: 2 }))
+    const r = await count(CARTON_NEW_SIZE, { newAssortment: { segment: 'Gents', sizes } })
+    assert.ok(r.status === 'counted' && r.waiting && r.pairs === 12, JSON.stringify(r))
+    const before = await bal('PUG105G', '6', 'carton')
+    const art = (await h.db.execute<{ id: number }>(sql`SELECT id FROM articles WHERE "artCode" = 'PUG105G' AND "colorCode" = 'BRBR'`)).rows[0]
+    await h.db.execute(sql`INSERT INTO article_sizes ("articleId","sizeLabel","sortOrder") VALUES (${art.id}, '11', 11)`)
+    assert.equal((await resolvePendingScans(h.db, wh, 'PUG105G', 'BRBR')).cartonsPosted, 1)
+    assert.equal(await bal('PUG105G', '6', 'carton'), before + 2)
+    assert.equal(await bal('PUG105G', '11', 'carton'), 2)
+  })
+
+  test('a waiting carton is posted by the article list upload too (no box scans of it needed)', async () => {
+    const r = await count(CARTON_WAIT_UPLOAD, { newAssortment: { segment: 'Gents', sizes: ['6', '7', '8', '9', '10'].map((size) => ({ size, pairs: 2 })) } })
+    assert.ok(r.status === 'counted' && r.waiting && r.pairs === 10, JSON.stringify(r))
+    const plan = await planArticleUpload(h.db, [{ rowNumber: 2, artName: 'SM-997', artCode: 'SX0997G', color: 'N.Blue Bluish Gry', colorCode: 'NBGB', sizes: ['6', '7', '8', '9', '10'], division: 'Sparx', segment: 'Gents' }])
+    await applyArticleUpload(h.db, wh, plan, { fileName: 'test.xlsx', rowsRead: 1 })
+    assert.equal(await bal('SX0997G', '6', 'carton'), 2)
+    assert.equal(await bal('SX0997G', '10', 'carton'), 2)
   })
 })

@@ -2,7 +2,7 @@
 
 Status: implemented on the `development` branch and applied to the development database
 (ep-damp-scene) on 18 Nov 2026. Not yet applied to production; see
-`docs/runbooks/production-release.md`.
+`docs/runbooks/2026-11-18-first-release.md`.
 
 ## Why it changed
 

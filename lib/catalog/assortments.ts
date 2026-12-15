@@ -11,7 +11,8 @@ import { codeToRange } from './eva'
 import { expandSizeRange, normaliseSizeLabel, sortSizes } from './sizes'
 import type { AssortmentSize } from '../db/schema'
 
-export const DIVISIONS = ['Sparx', 'Flite EVA', 'Flite PU', 'Bahamas'] as const
+// 'Other' = articles of other companies (not Relaxo) — owner, 1 Dec 2026.
+export const DIVISIONS = ['Sparx', 'Flite EVA', 'Flite PU', 'Bahamas', 'Other'] as const
 // Same segments as the article list (Gents, Ladies, Kids); Baby comes from the Flite EVA assortment sheet.
 export const SEGMENTS = ['Gents', 'Ladies', 'Kids', 'Baby'] as const
 /**
@@ -87,6 +88,22 @@ export function rankAssortments<T extends Rankable>(options: T[], article: { cod
   const best = scored.filter(x => x.c === scored[0].c && x.s === scored[0].s).map(x => x.o)
   const pick = best.every(o => sameSizes(o.sizes, best[0].sizes)) ? best[0] : null
   return { eligible, best, pick }
+}
+
+/**
+ * One option per distinct pairs-per-size (owner, 7 Dec 2026: the same assortment was listed twice,
+ * e.g. as "Gents" and "Any"). Of each group the one kept is `keepId` (the proposal) when it is in
+ * the group, else the most specific for this article; the list keeps its order.
+ */
+export function distinctContents<T extends Rankable & { id: number }>(options: T[], article: { code: string; segment: string | null }, keepId?: number | null): T[] {
+  const score = (o: T) => (o.id === keepId ? 100 : 0) + coverRank(o.onlyFor, article.code) * 10 + segmentRank(o.segment, article.segment)
+  const kept: T[] = []
+  for (const o of options) {
+    const i = kept.findIndex(k => sameSizes(k.sizes, o.sizes))
+    if (i < 0) kept.push(o)
+    else if (score(o) > score(kept[i])) kept[i] = o
+  }
+  return kept
 }
 
 /** "HC003G, PUB… (family)" for screens. */

@@ -9,13 +9,13 @@ export interface NavItem { href: string; label: TranslationKey; icon: NavIcon; p
 /** In priority order: the first ones a role may open go in the bottom bar, the rest in "More". */
 export const NAV_ITEMS: NavItem[] = [
   { href: '/home', label: 'navHome', icon: 'home', permission: null },
-  { href: '/scanner', label: 'scanner', icon: 'scanner', permission: 'scan.record' },
+  // No stocktake (/scanner) here: phones open it from Inventory → Stocktake (owner, 6 Dec 2026).
   { href: '/orders', label: 'navOrders', icon: 'orders', permission: 'orders.view' },
   { href: '/inventory', label: 'navInventory', icon: 'inventory', permission: 'inventory.view.all' },
   { href: '/payments', label: 'navPayments', icon: 'payments', permission: 'payments.view' },
   { href: '/purchases', label: 'navPurchases', icon: 'purchases', permission: 'purchases.view' },
   { href: '/master', label: 'navMaster', icon: 'master', permission: 'users.view' },
-  { href: '/reports', label: 'navReports', icon: 'reports', permission: 'users.view' },
+  { href: '/reports', label: 'navReports', icon: 'reports', permission: 'reports.view' },
 ]
 
 /** Bottom bar slots before "More". */
@@ -42,11 +42,13 @@ export function sidebarSections(roles: readonly Role[]): SideSection[] {
     const base = hub ? '/orders/admin' : '/orders'
     const tabs: Array<[string, string]> = hub
       ? [['overview', 'Overview'], ['salesman', 'Salesman'],
-         ...(!isAccountant || roles.includes('picker') ? [['picker', 'Picker'] as [string, string]] : []),
+         // Picker (owner, 10 Dec 2026): only the pairs each picker picked.
+         ...(can('reports.pickers') ? [['picker', 'Picker'] as [string, string]] : []),
          ...(!isAccountant || roles.includes('biller') ? [['biller', 'Biller'] as [string, string]] : []),
          ...(!isAccountant || roles.includes('dispatcher') ? [['dispatcher', 'Dispatcher'] as [string, string]] : []),
          ['procurement', 'Procurement']]
-      : (['salesman', 'picker', 'biller', 'dispatcher'] as const).filter((r) => roles.includes(r)).map((r) => [r, r[0].toUpperCase() + r.slice(1)])
+      // No Picker tab for pickers (owner, 7 Dec 2026): their figures are on Home.
+      : (['salesman', 'biller', 'dispatcher'] as const).filter((r) => roles.includes(r)).map((r) => [r, r[0].toUpperCase() + r.slice(1)])
     orders = { href: base, label: 'Orders', icon: 'orders', children: tabs.length > 1 ? tabs.map(([h, l]) => ({ href: `${base}#${h}`, label: l })) : undefined }
   }
 
@@ -58,8 +60,12 @@ export function sidebarSections(roles: readonly Role[]): SideSection[] {
       { href: '/master#suppliers', label: 'Suppliers' },
       { href: '/master#articles', label: 'Articles' },
       { href: '/master#assortments', label: 'Assortments' },
+      { href: '/master#delivery', label: 'Delivery partners' },
       ...(isAccountant ? [] : [{ href: '/master#sets', label: 'Sets' }, { href: '/master#bill', label: 'Bill template' }]),
       { href: '/master#banks', label: 'Banks' },
+      ...(isAccountant ? [] : [{ href: '/master#settings', label: 'Settings' }]),
+      // Retailer shop: home page editor, extra discounts, article types (owner, 4 Dec 2026).
+      ...(can('articles.edit') ? [{ href: isAccountant ? '/master/shop#types' : '/master/shop', label: 'Shop' }] : []),
     ],
   } : null
 
@@ -67,21 +73,29 @@ export function sidebarSections(roles: readonly Role[]): SideSection[] {
     { title: null, links: [{ href: '/home', label: 'Home', icon: 'home' }] },
     { title: 'Daily work', links: [
       ...(orders ? [orders] : []),
-      // Payments (owner, 22 Nov 2026): what retailers owe, money received, cheques.
-      ...(can('payments.view') ? [{ href: '/payments', label: 'Payments', icon: 'payments' as NavIcon, children: [
-        { href: '/payments#outstanding', label: 'Outstanding' }, { href: '/payments#slips', label: 'Slips' }, { href: '/payments#bank', label: 'Bank statement' }, { href: '/payments#cheques', label: 'Payments & cheques' },
+      // Payments (owner, 22 Nov 2026): what retailers owe, money received, cheques. A salesman sees only
+      // his collections and party statements (6 Dec 2026); the office tabs are the same as on the page.
+      ...(can('payments.view') ? [{ href: '/payments', label: 'Payments', icon: 'payments' as NavIcon, children: can('payments.record') ? [
+        { href: '/payments#outstanding', label: 'Outstanding' }, { href: '/payments#collections', label: 'Collections' },
+        { href: '/payments#bank', label: 'Bank statement' }, { href: '/payments#payments', label: 'Payments' },
         { href: '/payments#statement', label: 'Party statement' },
-        { href: '/payments#creditnotes', label: 'Credit notes' }, { href: '/payments#opening', label: 'Opening balances' },
+        { href: '/payments#creditnotes', label: 'Credit notes' }, { href: '/payments#returns', label: 'Returns' },
+        { href: '/payments#opening', label: 'Opening balances' },
+      ] : [
+        { href: '/payments#collections', label: 'Collections' }, { href: '/payments#statement', label: 'Party statement' },
       ] }] : []),
     ] },
     { title: 'Stock', links: [
       ...(can('inventory.view.all') ? [{ href: '/inventory', label: 'Inventory', icon: 'inventory' as NavIcon, children: [
         { href: '/inventory#overview', label: 'Overview' }, { href: '/inventory#stock', label: 'Stock' },
         { href: '/inventory#movements', label: 'Movements' }, { href: '/inventory#dispatch', label: 'Unscanned dispatch' },
+        // WhatsApp stock photos (owner, 15 Dec 2026): its own page, not a hash tab.
+        ...(can('stockphotos.share') ? [{ href: '/inventory/photos', label: 'Stock photos' }] : []),
       ] }] : []),
-      // Scanner sits with Inventory (owner 23 Nov 2026). A top-level link, not an Inventory sub-item:
-      // sub-items are hash tabs of /inventory, and this keeps it reachable when the sidebar is collapsed.
-      ...(can('scan.record') ? [{ href: '/scanner', label: 'Scanner', icon: 'scanner' as NavIcon }] : []),
+      // Stocktake (the godown count, /scanner) sits with Inventory (owner 23 Nov 2026; renamed from
+      // "Scanner" 6 Dec 2026). A top-level link, not an Inventory sub-item: sub-items are hash tabs of
+      // /inventory, and this keeps it reachable when the sidebar is collapsed.
+      ...(can('scan.record') ? [{ href: '/scanner', label: 'Stocktake', icon: 'scanner' as NavIcon }] : []),
       ...(can('purchases.view') ? [{ href: '/purchases', label: 'Purchases', icon: 'purchases' as NavIcon, children: [
         { href: '/purchases#bills', label: 'Bills' }, { href: '/purchases#receive', label: 'Receive' },
         { href: '/purchases#expected', label: 'Expected stock' }, { href: '/purchases#unexpected', label: 'Unexpected' },
@@ -89,7 +103,10 @@ export function sidebarSections(roles: readonly Role[]): SideSection[] {
     ] },
     { title: 'Setup', links: [
       ...(master ? [master] : []),
-      ...(can('users.view') ? [{ href: '/reports', label: 'Reports', icon: 'reports' as NavIcon }] : []),
+      ...(can('reports.view') ? [{ href: '/reports', label: 'Reports', icon: 'reports' as NavIcon, children: [
+        ...(can('reports.sales') ? [{ href: '/reports#sales', label: 'Sales' }] : []),
+        ...(can('reports.pickers') ? [{ href: '/reports#pickers', label: 'Pickers' }] : []),
+      ] }] : []),
     ] },
   ]
   return sections.filter((s) => s.links.length > 0)
@@ -111,7 +128,7 @@ export function goToTargets(sections: SideSection[], roles: readonly Role[]): Go
     ['h', 'Home', top('/home')],
     ['o', 'Orders', orders?.href],
     ['i', 'Inventory', top('/inventory')],
-    ['s', 'Scanner', top('/scanner')],
+    ['s', 'Stocktake', top('/scanner')],
     ['b', 'Billing', billing],
     ['y', 'Payments', top('/payments')],
     ['p', 'Purchases', top('/purchases')],

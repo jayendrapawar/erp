@@ -24,7 +24,7 @@ import { bumpCatalogueVersion } from './version'
 export { ARTICLE_UPLOAD_COLUMNS, articleTemplateCsv } from './article-upload-columns'
 
 const DIVISION_BY_SOURCE: Record<string, string> = {
-  SPARX: 'Sparx', PU: 'Flite PU', 'FLITE PU': 'Flite PU', FLITE: 'Flite EVA', EVA: 'Flite EVA', 'FLITE EVA': 'Flite EVA', BAHAMAS: 'Bahamas',
+  SPARX: 'Sparx', PU: 'Flite PU', 'FLITE PU': 'Flite PU', FLITE: 'Flite EVA', EVA: 'Flite EVA', 'FLITE EVA': 'Flite EVA', BAHAMAS: 'Bahamas', OTHER: 'Other',
 }
 
 /** Colour-name key: case, spacing and "D . Pink" style dots do not matter. */
@@ -309,13 +309,18 @@ export async function applyArticleUpload(db: DbOrTx, actor: Actor, plan: UploadP
     await audit(tx, { actor, action: 'article.list_uploaded', entityType: 'article_upload', entityId: new Date().toISOString(),
       after: { file: meta.fileName, rowsRead: meta.rowsRead, segmentsSet: plan.attrs.filter((a) => a.segment).length, added: plan.add.length, addedPending: plan.addPending.length, filled: plan.fill.length, alreadyThere: plan.alreadyThere } })
 
-    // Boxes scanned before their article existed: post them now (only codes that have waiting scans).
+    // Boxes scanned (and sealed stocktake cartons counted) before their article existed: post them now
+    // (only codes that have waiting scans or cartons).
     const keys = JSON.stringify([...plan.add.map((v) => `${v.artCode}|${v.colorCode}`), ...plan.fill.map((f) => `${f.artCode}|${f.colorCode}`)])
     let resolvedScans = 0
     if (keys !== '[]') {
       const waiting = (await tx.execute<{ code: string; colour: string }>(sql`
-        SELECT DISTINCT "articleCode" AS code, "colourCode" AS colour FROM scan_events
+        SELECT "articleCode" AS code, "colourCode" AS colour FROM scan_events
          WHERE status = 'active' AND resolution <> 'resolved'
+           AND ("articleCode" || '|' || "colourCode") IN (SELECT json_array_elements_text(${keys}::json))
+        UNION
+        SELECT "articleCode", "colourCode" FROM carton_receipts
+         WHERE "waitingSizes" IS NOT NULL AND "postedAt" IS NULL AND status = 'active'
            AND ("articleCode" || '|' || "colourCode") IN (SELECT json_array_elements_text(${keys}::json))`)).rows
       for (const w of waiting) resolvedScans += (await resolvePendingScans(tx, actor, w.code, w.colour)).resolved
     }

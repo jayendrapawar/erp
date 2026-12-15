@@ -2,12 +2,15 @@
 
 import { useShowMore } from '@/components/show-more'
 import { sizeWithCode } from '@/lib/orders/size-label'
-import { useState, useTransition, useMemo, useEffect, useCallback, useRef } from 'react'
+import { useState, useTransition, useMemo, useEffect, useRef } from 'react'
 import { useUrlFilters } from '@/lib/use-url-filters'
 import { useListKeys } from '@/lib/shortcuts/list'
 import { applyColumnFilters, FilterRow, FiltersButton, FilterSummary, type ColumnFilterDef, type FilterValues } from '@/components/column-filters'
-import { StatusPill, fmt, PageHeader, StatCard } from '../_components/shared'
-import { adminAssignPicker, adminUnassignPicker, getOrderWithItems, getPickerAssignments, deleteOrder, getBillsForPrint } from '@/app/actions/orders'
+import { StatusPill, ChangeTag, fmt, PageHeader, StatCard } from '../_components/shared'
+import { ArticleNoteChip } from '@/components/orders/article-note'
+import { cleanArticleNotes, noteFor, type ArticleNotes } from '@/lib/orders/article-notes'
+import { getOrderWithItems, deleteOrder, getBillsForPrint } from '@/app/actions/orders'
+import { restoreBill } from '@/app/actions/billing'
 import { BillDetailCard } from '@/components/bill-detail-card'
 import { amountsFromLines, type BillAmounts } from '@/lib/billing/bill-amounts'
 import { DialogKeys } from '@/components/dialog-keys'
@@ -17,6 +20,8 @@ interface MrpLine {
   mrp: number
   qty: number
   lineDiscPct?: number
+  /** The row's own discount % (item-wise, 2 Dec 2026). */
+  disc?: number
 }
 
 interface OrderRow {
@@ -26,6 +31,8 @@ interface OrderRow {
   status: string
   orderedAt: Date
   updatedAt: Date
+  /** Set once billed: a cancelled order with it had its bill cancelled (Restore bill). */
+  billedAt?: Date | null
   salesmanId: string | null
   pickerId: string | null
   dispatcherId: string | null
@@ -40,6 +47,7 @@ interface Props {
   readOnly?: boolean
   /** Externally controlled picker map — when provided, overrides local state */
   pickerMapOverride?: Record<number, string>
+  /** No longer called (no Assign picker since 7 Dec 2026); kept so the hub compiles unchanged. */
   onPickerChange?: (orderId: number, pickerId: string | null) => void
 }
 
@@ -66,46 +74,7 @@ function orderTag(orderedAt: Date, updatedAt: Date): 'new' | 'updated' | null {
 
 const ALL_STATUSES = ['pending', 'assigned', 'packed', 'dispatched', 'delivered', 'cancelled']
 
-/**
- * Picker list. A pick with the mouse or a finger saves at once (as before). With the keyboard, ↑↓
- * on a closed list change the value on every press (Windows), so a keyboard change waits: Enter or
- * leaving the list saves it, Esc puts the old picker back (docs/architecture/keyboard.md).
- */
-function PickerSelect({ value, pickers, onCommit, disabled, className, ...rest }: {
-  value: string; pickers: Props['pickers']; onCommit: (pickerId: string) => void; disabled?: boolean; className?: string; 'aria-label'?: string
-}) {
-  const [draft, setDraft] = useState<string | null>(null)
-  const byKey = useRef(false)
-  const shown = draft ?? value
-  const commit = () => { if (draft !== null && draft !== value) onCommit(draft); setDraft(null) }
-  return (
-    <select
-      {...rest}
-      disabled={disabled}
-      value={shown}
-      onKeyDown={e => {
-        if (e.key === 'Enter') { e.preventDefault(); commit() }
-        else if (e.key === 'Escape' && draft !== null) { e.preventDefault(); setDraft(null) }
-        else byKey.current = true
-      }}
-      onChange={e => {
-        if (byKey.current) { byKey.current = false; setDraft(e.target.value); return }
-        setDraft(null); onCommit(e.target.value)
-      }}
-      onBlur={commit}
-      onMouseDown={() => { byKey.current = false }}
-      className={className}
-    >
-      <option value="">Select picker</option>
-      {pickers.map(p => (
-        <option key={p.id} value={p.id}>{p.name ?? p.email}</option>
-      ))}
-    </select>
-  )
-}
-
-export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = false, pickerMapOverride, onPickerChange }: Props) {
-  const [isPending, startTransition] = useTransition()
+export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = false, pickerMapOverride }: Props) {
   const [filters, setFilters] = useState<FilterValues>({})
   // Opened from Ctrl+K "# " search: /orders/admin?f.order=…#overview
   useUrlFilters(['order', 'shop'], v => setFilters(f => ({ ...f, ...v })))
@@ -137,23 +106,10 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
     })
   }, [orders, pickerMapOverride])
 
-  // Poll every 15 s (standalone page) so picker self-assigns appear without reload
-  const refreshPickerMap = useCallback(() => {
-    if (pickerMapOverride) return // AdminHub handles sync via onPickerChange
-    startTransition(async () => {
-      const fresh = await getPickerAssignments()
-      setLocalPickerMap(fresh)
-    })
-  }, [pickerMapOverride]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    const id = setInterval(refreshPickerMap, 15_000)
-    return () => clearInterval(id)
-  }, [refreshPickerMap])
-
   // ── Detail panel ──
   const [detailOrder, setDetailOrder] = useState<OrderRow | null>(null)
   const [detailItems, setDetailItems] = useState<DetailItem[]>([])
+  const [detailNotes, setDetailNotes] = useState<ArticleNotes>({})
   const [detailBillLines, setDetailBillLines] = useState<MrpLine[]>([])
   // The bill's saved amounts and line discount (getBillsForPrint: the same query the printed bill uses).
   const [detailBill, setDetailBill] = useState<{ lineDiscPct: number; amounts: BillAmounts; unpaidPaise: number | null } | null>(null)
@@ -165,6 +121,32 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
   const [deleteConfirmId, setDeleteConfirmId] = useState<number | null>(null)
   const [isDeleting, startDeleteTransition] = useTransition()
   const [deletedIds, setDeletedIds] = useState<Set<number>>(new Set())
+
+  // ── Restore a cancelled bill (admins, 2 Dec 2026): 1 server call; the row shows its old status again ──
+  const [restoredStatus, setRestoredStatus] = useState<Record<number, string>>({})
+  const [isRestoring, startRestoreTransition] = useTransition()
+  const [restoreError, setRestoreError] = useState('')
+  function handleRestoreBill(order: OrderRow) {
+    if (!window.confirm(`Restore the cancelled bill of ${order.orderNumber} (${order.shopkeeperName})?
+
+It comes back with the same bill number, date and amount. Its boxes go out of stock again, and money paid against it is set against it again.`)) return
+    setRestoreError('')
+    startRestoreTransition(async () => {
+      try {
+        const r = await restoreBill(order.id)
+        setRestoredStatus(prev => ({ ...prev, [order.id]: r.status }))
+        setDetailOrder(null)
+        const notes = [
+          `Bill ${r.billNo} restored (${r.status}). ${r.boxes} box${r.boxes === 1 ? '' : 'es'} out of stock again.`,
+          r.stock.unscanned_dispatch ? `${r.stock.unscanned_dispatch} box${r.stock.unscanned_dispatch === 1 ? ' was' : 'es were'} not in stock (listed under Unscanned dispatch).` : '',
+          r.discountDropped ? 'The early-payment discount on this bill was removed when it was cancelled. Enter it again in Payments if it still applies.' : '',
+        ].filter(Boolean)
+        window.alert(notes.join('\n\n'))
+      } catch (e) {
+        setRestoreError(e instanceof Error && e.message ? e.message : 'Could not restore the bill (network problem). Try again.')
+      }
+    })
+  }
 
   function handleDeleteOrder(orderId: number) {
     startDeleteTransition(async () => {
@@ -181,9 +163,11 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
     setDetailBillLines([])
     setDetailBill(null)
     setDetailError('')
+    setRestoreError('')
     setDetailLoading(true)
     try {
-      const { items } = await getOrderWithItems(order.id)
+      const { order: o, items } = await getOrderWithItems(order.id)
+      setDetailNotes(cleanArticleNotes(o.articleNotes))
       setDetailItems(items as DetailItem[])
     } catch (e: unknown) {
       setDetailError(e instanceof Error ? e.message : 'Failed to load order details.')
@@ -191,11 +175,12 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
       setDetailLoading(false)
     }
 
-    // If billed (or later status), fetch persisted bill items
-    if (['billed', 'dispatched', 'delivered'].includes(order.status)) {
+    // If billed (or later status), fetch persisted bill items; a cancelled bill's items too (owner, 3 Dec 2026)
+    const wasBilled = order.status === 'cancelled' && !!order.billedAt
+    if (['billed', 'dispatched', 'delivered'].includes(order.status) || wasBilled) {
       setDetailBillLinesLoading(true)
       try {
-        const bill = (await getBillsForPrint([order.id]))[order.id]
+        const bill = (await getBillsForPrint([order.id], { cancelled: wasBilled }))[order.id]
         const lines = bill?.lines ?? []
         const disc = bill?.lineDiscPct ?? 30
         setDetailBillLines(lines)
@@ -208,30 +193,8 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
     }
   }
 
-  // Assign / unassign a picker: shown at once (safe and reversible); if the server refuses, the
-  // previous picker comes back and the reason is shown (Orders speed, 22 Nov 2026).
-  const [assignError, setAssignError] = useState('')
-  function setPickerLocally(orderId: number, pickerId: string | null) {
-    setLocalPickerMap(prev => { const n = { ...prev }; if (pickerId) n[orderId] = pickerId; else delete n[orderId]; return n })
-    onPickerChange?.(orderId, pickerId)
-  }
-  function handlePickerSelect(orderId: number, pickerId: string) {
-    const before = pickerMap[orderId] ?? null
-    setAssignError('')
-    setPickerLocally(orderId, pickerId || null)
-    startTransition(async () => {
-      try {
-        if (pickerId) await adminAssignPicker(orderId, pickerId)
-        else await adminUnassignPicker(orderId)
-        // Refresh local map to authoritative state (standalone page only)
-        if (pickerId && !pickerMapOverride) setLocalPickerMap(await getPickerAssignments())
-      } catch (e) {
-        setPickerLocally(orderId, before)
-        const order = orders.find(o => o.id === orderId)
-        setAssignError(`${order?.orderNumber ?? 'Order'}: ${e instanceof Error && e.message ? e.message : 'picker not changed'} — it is back as it was.`)
-      }
-    })
-  }
+  // Who picked an order: named by the biller on the bill (owner, 7 Dec 2026: no Assign picker here).
+  const pickerName = (orderId: number) => { const p = pickers.find(x => x.id === (pickerMap[orderId] ?? '')); return p ? (p.name ?? p.email) : '' }
 
   // Orders list filters (one per column; phones: Filters button).
   const orderFilters: ColumnFilterDef<OrderRow>[] = useMemo(() => [
@@ -243,12 +206,13 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
   ], [pickers, pickerMap])
 
   const filteredOrders = useMemo(() => {
-    let list = applyColumnFilters(orders.filter(o => !deletedIds.has(o.id)), orderFilters, filters)
+    const live = orders.filter(o => !deletedIds.has(o.id)).map(o => (restoredStatus[o.id] ? { ...o, status: restoredStatus[o.id] } : o))
+    let list = applyColumnFilters(live, orderFilters, filters)
     if (sortBy === 'date-desc') list = [...list].sort((a, b) => new Date(b.orderedAt).getTime() - new Date(a.orderedAt).getTime())
     if (sortBy === 'date-asc')  list = [...list].sort((a, b) => new Date(a.orderedAt).getTime() - new Date(b.orderedAt).getTime())
     if (sortBy === 'order')     list = [...list].sort((a, b) => a.orderNumber.localeCompare(b.orderNumber))
     return list
-  }, [orders, deletedIds, orderFilters, filters, sortBy])
+  }, [orders, deletedIds, restoredStatus, orderFilters, filters, sortBy])
   // Draw 100 orders at a time (filters still search every loaded order).
   const { visible: shownOrders, more: moreOrders } = useShowMore(filteredOrders, 100, [filters, sortBy])
 
@@ -260,10 +224,6 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
           <PageHeader title="Orders &amp; Billing" subtitle="Every order from booking to billing and dispatch" />
           <a href="/home" className="text-sm text-muted-foreground hover:text-foreground transition-colors">← Home</a>
         </div>
-        )}
-
-        {assignError && (
-          <p role="alert" className="mb-4 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-900/20 dark:text-red-300">{assignError}</p>
         )}
 
         {/* Stats */}
@@ -313,11 +273,7 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
                     <StatusPill status={detailOrder.status} />
                     {(() => {
                       const tag = orderTag(detailOrder.orderedAt, detailOrder.updatedAt)
-                      return tag === 'new'
-                        ? <span className="inline-flex items-center border-l-2 border-green-500 pl-1.5 pr-1 py-px text-[10px] font-medium text-green-600 dark:text-green-400 tracking-wide">NEW</span>
-                        : tag === 'updated'
-                          ? <span className="inline-flex items-center border-l-2 border-blue-400 pl-1.5 pr-1 py-px text-[10px] font-medium text-blue-500 dark:text-blue-400 tracking-wide">UPDATED</span>
-                          : null
+                      return <ChangeTag tag={tag} />
                     })()}
                   </div>
                   <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
@@ -332,21 +288,10 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
                   </div>
                 </div>
 
-                {/* Admin controls */}
-                <div className="rounded-xl border border-border bg-card p-4 space-y-3">
-                  <p className="text-xs font-semibold text-foreground uppercase tracking-wide">Admin Controls</p>
-                  <div className="space-y-2">
-                    <div>
-                      <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide mb-1">Assign Picker</p>
-                      <PickerSelect
-                        disabled={isPending}
-                        value={pickerMap[detailOrder.id] ?? ''}
-                        pickers={pickers}
-                        onCommit={v => handlePickerSelect(detailOrder.id, v)}
-                        className="w-full rounded-lg border border-border bg-background px-2 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
-                      />
-                    </div>
-                  </div>
+                {/* Who picked it: named by the biller on the bill (owner, 7 Dec 2026: no Assign picker). */}
+                <div className="rounded-xl border border-border bg-card px-4 py-3">
+                  <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide mb-1">Picker</p>
+                  <p className="text-sm text-foreground">{pickerName(detailOrder.id) || 'Named by the biller when billing'}</p>
                 </div>
 
                 {/* Items */}
@@ -419,6 +364,7 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
                                       rowSpan={colorGroups.length}
                                     >
                                       {artNumber}
+                                      <ArticleNoteChip note={noteFor(detailNotes, artNumber)} className="mt-1 block w-fit max-w-[10rem]" />
                                       {showPacked && (
                                         <>
                                           <span className="block font-normal text-muted-foreground tabular-nums mt-0.5">{allOrd} ord</span>
@@ -501,8 +447,8 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
                   })()}
                 </div>
 
-                {/* ── Bill Details ── shown when billed / dispatched / delivered */}
-                {['billed', 'dispatched', 'delivered'].includes(detailOrder.status) && (() => {
+                {/* ── Bill Details ── shown when billed / dispatched / delivered, and for a cancelled bill */}
+                {(['billed', 'dispatched', 'delivered'].includes(detailOrder.status) || (detailOrder.status === 'cancelled' && !!detailOrder.billedAt)) && (() => {
                   if (detailBillLinesLoading) {
                     return (
                       <div className="rounded-xl border border-border bg-card overflow-hidden">
@@ -533,8 +479,32 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
                     )
                   }
 
-                  return detailBill && <BillDetailCard lines={detailBillLines} lineDiscPct={detailBill.lineDiscPct} amounts={detailBill.amounts} unpaidPaise={detailBill.unpaidPaise} />
+                  const card = detailBill && <BillDetailCard lines={detailBillLines} lineDiscPct={detailBill.lineDiscPct} amounts={detailBill.amounts} unpaidPaise={detailBill.unpaidPaise} />
+                  if (detailOrder.status !== 'cancelled') return card
+                  return (
+                    <div className="space-y-1.5">
+                      <p className="text-xs font-medium text-red-600 dark:text-red-400">Cancelled bill — these boxes are back in stock until the bill is restored.</p>
+                      {card}
+                    </div>
+                  )
                 })()}
+
+                {/* Restore a cancelled bill — admins only (the server checks too) */}
+                {!readOnly && detailOrder.status === 'cancelled' && detailOrder.billedAt && (
+                <div className="pt-2 space-y-2">
+                  {restoreError && (
+                    <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-900/20 dark:text-red-300">{restoreError}</p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleRestoreBill(detailOrder)}
+                    disabled={isRestoring}
+                    className="w-full rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50 transition-opacity"
+                  >
+                    {isRestoring ? 'Restoring…' : 'Restore bill (same number)'}
+                  </button>
+                </div>
+                )}
 
                 {/* Delete order — hidden for read-only roles (e.g. accountant) */}
                 {!readOnly && (
@@ -623,12 +593,7 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
                     <p className="font-mono text-xs font-semibold text-foreground">{order.orderNumber}</p>
                     <p className="text-sm font-medium text-foreground mt-0.5">{order.shopkeeperName}</p>
                     <div className="flex items-center gap-2 flex-wrap mt-0.5">
-                      {tag === 'new' && (
-                        <span className="inline-flex items-center border-l-2 border-green-500 pl-1.5 pr-1 py-px text-[10px] font-medium text-green-600 dark:text-green-400 tracking-wide">NEW</span>
-                      )}
-                      {tag === 'updated' && (
-                        <span className="inline-flex items-center border-l-2 border-blue-400 pl-1.5 pr-1 py-px text-[10px] font-medium text-blue-500 dark:text-blue-400 tracking-wide">UPDATED</span>
-                      )}
+                      <ChangeTag tag={tag} />
                       <span className="text-xs text-muted-foreground">
                         {tag === 'updated' ? fmt(order.updatedAt) : fmt(order.orderedAt)}
                       </span>
@@ -651,7 +616,7 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
                   <th className="text-left px-4 py-3 font-medium text-muted-foreground">Shopkeeper</th>
                   <th className="text-left px-4 py-3 font-medium text-muted-foreground">Status</th>
                   <th className="text-left px-4 py-3 font-medium text-muted-foreground">Date</th>
-                  <th className="text-left px-4 py-3 font-medium text-muted-foreground">Assign Picker</th>
+                  <th className="text-left px-4 py-3 font-medium text-muted-foreground">Picker</th>
                 </tr>
                 <FilterRow columns={orderFilters} values={filters} onChange={setFilters} firstCellClass="px-4" cellClass="px-4" />
               </thead>
@@ -670,27 +635,13 @@ export function AdminDashboard({ stats, orders, pickers, embedded, readOnly = fa
                       <td className="px-4 py-3"><StatusPill status={order.status} /></td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          {tag === 'new' && (
-                            <span className="inline-flex items-center border-l-2 border-green-500 pl-1.5 pr-1 py-px text-[10px] font-medium text-green-600 dark:text-green-400 tracking-wide">NEW</span>
-                          )}
-                          {tag === 'updated' && (
-                            <span className="inline-flex items-center border-l-2 border-blue-400 pl-1.5 pr-1 py-px text-[10px] font-medium text-blue-500 dark:text-blue-400 tracking-wide">UPDATED</span>
-                          )}
+                          <ChangeTag tag={tag} />
                           <span className="text-muted-foreground text-xs">
                             {tag === 'updated' ? fmt(order.updatedAt) : fmt(order.orderedAt)}
                           </span>
                         </div>
                       </td>
-                      <td className="px-4 py-3" onClick={e => e.stopPropagation()}>
-                        <PickerSelect
-                          disabled={isPending}
-                          value={pickerMap[order.id] ?? ''}
-                          pickers={pickers}
-                          onCommit={v => handlePickerSelect(order.id, v)}
-                          aria-label={`Picker for ${order.orderNumber}`}
-                          className="rounded-md border border-border bg-background px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
-                        />
-                      </td>
+                      <td className="px-4 py-3 text-xs text-muted-foreground">{pickerName(order.id) || '—'}</td>
                     </tr>
                   )
                 })}

@@ -17,8 +17,11 @@ export const pool = new Pool({
   idleTimeoutMillis: 20_000,
   connectionTimeoutMillis: 15_000,
   keepAlive: true,
-  // Required for Neon / most managed Postgres providers
-  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
+  // TLS with the server certificate VERIFIED (audit SEC-03, 15 Dec 2026). In practice the DATABASE_URL's
+  // `sslmode=require` decides — pg reads it after this option and treats it as verify-full — and it was
+  // measured that Neon's certificate is verified (authorized: true). This line used to say
+  // rejectUnauthorized: false, which looked like no check but was overridden; now both agree.
+  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: true } : false,
 })
 
 pool.on('error', (err) => {

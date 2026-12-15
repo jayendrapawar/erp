@@ -1,6 +1,6 @@
 'use client'
 
-import { playAlreadyScanned, playNewArticle, playScanOk } from '@/lib/scan-sound'
+import { playAlreadyScanned, playNewArticle, playScanOk, playWrongColour, playWrongPair } from '@/lib/scan-sound'
 import jsQR from 'jsqr'
 import {
   useCallback, useEffect, useId, useImperativeHandle, useMemo,
@@ -8,7 +8,8 @@ import {
 } from 'react'
 import { fuzzyFilter } from '@/lib/fuzzy'
 import { useScanForwarder } from '@/lib/shortcuts'
-import { buildInvoiceHtml } from '@/lib/bill-html'
+import { billsTitle, buildInvoiceHtml } from '@/lib/bill-html'
+import { openPrintPreview } from '@/lib/print-preview'
 import { getBillTemplate } from '@/app/actions/bill-template'
 import type { BillTemplate } from '@/lib/bill-template'
 import { SCAN_INTERVAL_MS, SCAN_MAX_DIM } from '@/components/scanner/constants'
@@ -17,14 +18,22 @@ import { isValidWarehouseQr, parseQr, type ParsedQr } from '@/lib/qr-parser'
 import { PageNav } from '@/components/page-nav'
 import { NewArticleDialog } from '@/components/scanner/new-article-dialog'
 import {
-  discardDirectBillDraft, generateDirectBillFromDraft, getOpenDirectBillDrafts, openDirectBillDraft,
-  removeFromDirectBill, saveDirectBillDraft, scanIntoDirectBill, startDirectBillDraft,
+  discardDirectBillDraft, generateDirectBillFromDraft, getOpenDirectBillDrafts, getOpenOrdersForParty, openAdminBillEditor, openDirectBillDraft, openDirectBillForOrder,
+  moveDirectBillToOrder, removeFromDirectBill, saveAdminBillEditor, saveDirectBillDraft, scanIntoDirectBill, startDirectBillDraft,
 } from '@/app/actions/billing'
-import type { DraftHeader, DraftSummary, GeneratedBill, MasterMatch } from '@/lib/billing/bill-stock'
+import type { DraftDetail, DraftHeader, DraftSummary, GeneratedBill, MasterMatch, OrderForDirectBill } from '@/lib/billing/bill-stock'
+import type { AdminEditedBill, BillEditInfo } from '@/lib/billing/admin-edit-bill'
+import type { OpenPartyOrder } from '@/lib/billing/order-match'
+import { articleOnOrder, checkBox, checkKeyOf, matchBoxesToOrder, orderCheck, type BoxVerdict, type ReceiptBox } from '@/lib/billing/order-receipt'
+import { cartonWarning, formatPct, mrpWarning, noteDiscFor, type ArticleNotes } from '@/lib/orders/article-notes'
+import { NOT_ORDERED_KEY, OrderCheckPanel } from '@/components/billing/order-check-panel'
+import { readBoxLabel } from '@/lib/billing/box-label'
 import { DialogKeys } from '@/components/dialog-keys'
 import { askConfirm } from '@/components/confirm-dialog'
 import { BillTypeChoice } from '@/components/bill-type-choice'
-import { DEFAULT_BILL_RATES, computeBillTotals, ratePaise, ratesBp, toBp, type BillRates, type TaxType } from '@/lib/billing/bill-totals'
+import { billStartFor } from '@/lib/orders/bill-as'
+import { DEFAULT_BILL_RATES, computeBillTotals, lineDiscKey, receivedProblem, withReceived, ratePaise, ratesBp, toBp, type BillRates, type TaxType } from '@/lib/billing/bill-totals'
+import { MAX_BUNDLES, MAX_CARTONS, cleanBundles, cleanCartons } from '@/lib/billing/bundles'
 import { BillRatesFields, resolveRates, type RateEdits } from '@/components/bill-rates-fields'
 import { CreditNote, useCreditStatus } from '@/components/payments/credit-note'
 import { amountsFromTotals, billTotalRows, formatRs } from '@/lib/billing/bill-amounts'
@@ -46,6 +55,8 @@ export interface BillingVendor {
   code: string | null   // area
   phone: string | null
   address: string | null
+  /** The party's GSTIN (printed on GST bills); null = none. */
+  gst?: string | null
   /** Bill type in the retailer master (the bill's default). */
   taxType: TaxType
 }
@@ -62,6 +73,26 @@ interface BillLine {
   boxCodes: string[]
   /** Boxes on this line that the warehouse never scanned into stock (Direct Billing). */
   notInStock: number
+  /** Boxes added by hand, with their size and colour when typed (owner, 28 Nov 2026). qty = boxCodes + these. */
+  hand: { size: string; colour: string; qty: number }[]
+}
+
+/** Add hand boxes to a line's list: same size and colour → one entry. */
+function addHand(hand: BillLine['hand'], size: string, colour: string, qty: number): BillLine['hand'] {
+  const i = hand.findIndex(h => h.size === size && h.colour === colour)
+  return i >= 0 ? hand.map((h, n) => (n === i ? { ...h, qty: h.qty + qty } : h)) : [...hand, { size, colour, qty }]
+}
+/** "2 by hand · size 7 BLACK, 1 by hand" for the bill line. */
+function handLabel(hand: BillLine['hand']): string {
+  return hand.map(h => `${h.qty} by hand${h.size || h.colour ? ` · ${[h.size && `size ${h.size}`, h.colour].filter(Boolean).join(' ')}` : ''}`).join(', ')
+}
+
+/** The scanned boxes on the bill, read from their labels (for the order check). */
+function boxesOf(lines: readonly BillLine[]): ReceiptBox[] {
+  return lines.flatMap(l => l.boxCodes.flatMap(raw => {
+    const b = readBoxLabel(raw)
+    return b.ok ? [{ articleCode: b.box.articleCode, sizeLabel: b.box.sizeLabel, colourCode: b.box.colourCode }] : []
+  }))
 }
 
 function lineKey(art: string, mrp: number) {
@@ -128,24 +159,24 @@ const SearchCombobox = forwardRef(function SearchComboboxInner<T>(
     if (activeEl) activeEl.scrollIntoView({ block: 'nearest' })
   }, [activeIdx, open])
 
+  // The best match (index 0) sits next to the box: at the bottom of a list that opens upwards,
+  // at the top of one that opens downwards. Keep it in view and the arrows moving the way they point.
   useEffect(() => {
     if (results.length > 0) {
       setActiveIdx(0)
-      if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight
+      if (listRef.current) listRef.current.scrollTop = dropUp ? listRef.current.scrollHeight : 0
     }
-  }, [results])
+  }, [results, dropUp])
 
   function handleKey(e: React.KeyboardEvent<HTMLInputElement>) {
     if (!open) {
       if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { setOpen(true); e.preventDefault() }
       return
     }
-    if (e.key === 'ArrowUp') {
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault()
-      setActiveIdx(i => Math.min(i + 1, results.length - 1))
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault()
-      setActiveIdx(i => Math.max(i - 1, 0))
+      const away = (e.key === 'ArrowUp') === dropUp // moving away from the box = further down the results
+      setActiveIdx(i => away ? Math.min(i + 1, results.length - 1) : Math.max(i - 1, 0))
     } else if (e.key === 'Enter') {
       e.preventDefault()
       const item = results[activeIdx]
@@ -179,15 +210,22 @@ const SearchCombobox = forwardRef(function SearchComboboxInner<T>(
           disabled={disabled}
           onChange={e => { onInputChange(e.target.value); setOpen(true) }}
           onFocus={() => setOpen(true)}
+          // Leaving the box (Tab, tap elsewhere, phone keyboard closed) closes its list. Picking from
+          // the list and the clear button keep focus in the box, so they are not affected.
+          onBlur={() => setOpen(false)}
           onKeyDown={handleKey}
-          className={`w-full rounded-xl border border-border bg-background pl-9 pr-9 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50 disabled:cursor-not-allowed transition-colors ${hideLabel ? 'h-12' : 'py-2.5'}`}
+          className={`w-full rounded-xl border border-border bg-background pl-9 pr-11 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50 disabled:cursor-not-allowed transition-colors ${hideLabel ? 'h-12' : 'py-2.5'}`}
         />
         {inputValue && !disabled && (
           <button
             type="button"
             aria-label="Clear"
+            // Phones: a full-height tap area (the 16px icon alone was easy to miss), and the press
+            // must not take focus from the box (the keyboard closing mid-tap lost the clear).
+            onPointerDown={e => e.preventDefault()}
+            onMouseDown={e => e.preventDefault()}
             onClick={() => { onClear(); setOpen(false) }}
-            className="absolute right-3 text-muted-foreground hover:text-foreground"
+            className="absolute inset-y-0 right-0 flex w-11 items-center justify-center rounded-r-xl text-muted-foreground hover:text-foreground"
           >
             <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
@@ -272,11 +310,31 @@ interface Props {
   rateDefaults?: BillRates
   /** Suppress the full-page chrome (header, sign-out) when embedded */
   embedded?: boolean
+  /**
+   * ⚡ Direct bill of an existing order (owner, 27 Nov 2026): the order's retailer is fixed, its
+   * ordered pairs are shown against the scanned boxes, and the bill is made on that order.
+   */
+  orderId?: number
+  /**
+   * Direct Billing: "Bill on ORD-…" opens the order's own billing screen (owner, 9 Dec 2026) — the
+   * boxes scanned here move onto the order first. Without it the button only marks the bill for the order.
+   */
+  onOpenOrder?: (order: { id: number; orderNumber: string; shopkeeperName: string }) => void
+  /**
+   * Admin Edit bill (owner, 1 Dec 2026): a billed bill opened here with everything on it. Boxes scanned
+   * are reserved at once; boxes taken off and other changes apply only on "Save changes".
+   */
+  editOrderId?: number
+  onBillEdited?: (data: AdminEditedBill) => void
+  /** The admin threw the edit away (the bill stays as it was). */
+  onEditDiscarded?: () => void
 }
 
 // ── Main Component ─────────────────────────────────────────────────────────────
 
-export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pickers = [], rateDefaults = DEFAULT_BILL_RATES, embedded }: Props) {
+export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pickers = [], rateDefaults = DEFAULT_BILL_RATES, embedded, orderId, onOpenOrder, editOrderId, onBillEdited, onEditDiscarded }: Props) {
+  const forOrder = orderId != null
+  const isEdit = editOrderId != null
 
   // Guard: vendors may briefly be undefined during SSR/hydration
   const safeVendors = vendors ?? []
@@ -286,10 +344,33 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   const [selectedVendor, setSelectedVendor] = useState<BillingVendor | null>(null)
   // Direct Billing: who picked the goods (kept on this screen only; chosen again for a resumed draft).
   const [pickedBy, setPickedBy] = useState('')
+  // Helpers when two or more people picked one bill (owner, 10 Dec 2026): each with the pairs written on
+  // his boxes; the main picker (Picked by) gets the rest (lib/orders/picker-splits.ts).
+  const [helpers, setHelpers] = useState<{ pickerId: string; pairs: string }[]>([])
+  const helperPairs = helpers.reduce((t, h) => t + (Number(h.pairs) > 0 ? Math.floor(Number(h.pairs)) : 0), 0)
+  // Total bundles (optional, owner 4 Dec 2026): saved on the bill, printed big for the tempo driver.
+  // Kept on this screen only, like Picked by (not on the draft).
+  const [bundles, setBundles] = useState('')
+  const bundlesNum = cleanBundles(bundles)
+  // Cartons next to the bundles (owner, 5 Dec 2026): printed as "7B/2K".
+  const [cartons, setCartons] = useState('')
+  const cartonsNum = cleanCartons(cartons)
   // Party balance / credit hold (payments, owner 22 Nov 2026): a held party needs an admin's "Allow".
-  const credit = useCreditStatus(onBillGenerated && selectedVendor && !selectedVendor.id.startsWith('draft-') ? { retailerId: selectedVendor.id } : null)
+  const credit = useCreditStatus((onBillGenerated || isEdit) && selectedVendor && !selectedVendor.id.startsWith('draft-') && !selectedVendor.id.startsWith('order-') ? { retailerId: selectedVendor.id } : null)
   const [allowHeld, setAllowHeld] = useState(false)
   useEffect(() => { setAllowHeld(false) }, [selectedVendor?.id])
+  // The party's open orders (owner, 4 Dec 2026: too many orders, or one forgotten): "Bill on ORD-…"
+  // bills that order instead of a new one beside it (rules: lib/billing/order-match.ts). 1 query per party.
+  const partyId = onBillGenerated && !forOrder && !isEdit && selectedVendor && !/^(bill|draft|order)-/.test(selectedVendor.id) ? selectedVendor.id : null
+  const [partyOrders, setPartyOrders] = useState<OpenPartyOrder[]>([])
+  const [matchOrderId, setMatchOrderId] = useState<number | null>(null)
+  useEffect(() => {
+    setPartyOrders([]); setMatchOrderId(null)
+    if (!partyId) return
+    let live = true
+    getOpenOrdersForParty(partyId).then((r) => { if (live) setPartyOrders(r) }).catch(() => { /* a hint only */ })
+    return () => { live = false }
+  }, [partyId])
   // Bill type (owner, 23 Nov 2026): from the retailer, changeable for this bill.
   const [taxType, setTaxType] = useState<TaxType>('intra_state')
   // Bill discount / GST typed on this bill (owner, 24 Nov 2026); empty = the defaults.
@@ -300,6 +381,8 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   const [walkPhone, setWalkPhone] = useState('')
   const [walkPaid, setWalkPaid] = useState<'cash' | 'upi' | ''>('')
   const [walkDisc, setWalkDisc] = useState('0')
+  // Round amount the walk-in customer paid (owner, 10 Dec 2026): becomes the bill total; empty = as worked out.
+  const [walkRecv, setWalkRecv] = useState('')
   function chooseVendor(v: BillingVendor | null) {
     setSelectedVendor(v)
     setSkQuery(v?.name ?? '')
@@ -308,7 +391,12 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   function toggleWalkIn(on: boolean) {
     setWalkIn(on)
     if (on) chooseVendor(null)
-    else { setWalkName(''); setWalkPhone(''); setWalkPaid(''); setWalkDisc('0') }
+    else { setWalkName(''); setWalkPhone(''); setWalkPaid(''); setWalkDisc('0'); setWalkRecv('') }
+    // ⚡ An order billed as walk-in (a Cash order, owner 10 Dec 2026): its name and phone, paid cash;
+    // back off walk-in → the order's party again.
+    const o = orderRef.current?.order
+    if (o && on) { setWalkName(o.shopkeeperName); setWalkPhone(o.shopkeeperPhone ?? ''); setWalkPaid('cash') }
+    if (o && !on) chooseVendor(vendorOfOrder(o))
   }
 
   const skResults = useMemo<BillingVendor[]>(() => {
@@ -327,7 +415,7 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   function commitLines(next: BillLine[]) { billLinesRef.current = next; setBillLines(next) }
 
   // ── Direct Billing drafts (server) ─────────────────────────────────────────
-  const directBill = !!onBillGenerated
+  const directBill = !!onBillGenerated || isEdit
   const [draftId, setDraftId] = useState<number | null>(null)
   const draftIdRef = useRef<number | null>(null)
   const draftPromiseRef = useRef<Promise<number> | null>(null)
@@ -335,18 +423,131 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   const [pendingScans, setPendingScans] = useState(0)
 
   function refreshDrafts() {
-    if (!directBill) return
+    if (!directBill || forOrder || isEdit) return
     getOpenDirectBillDrafts().then(setDrafts).catch(() => {})
   }
   useEffect(() => {
     refreshDrafts()
   }, [])
 
+  // ── ⚡ Direct bill of an order: the order, its lines and its draft (left open = carried on) ──
+  const [order, setOrder] = useState<OrderForDirectBill | null>(null)
+  // For the scan handlers (called from the camera loop): the order's article notes and lines.
+  const orderRef = useRef<OrderForDirectBill | null>(null)
+  useEffect(() => { orderRef.current = order }, [order])
+  /** The order's note asks for one MRP of this article and this is another (owner, 3 Dec 2026). */
+  const orderMrpWarning = (art: string, mrp: number) =>
+    orderRef.current ? mrpWarning(orderRef.current.order.articleNotes, orderRef.current.items, art, mrp) : null
+  /** What this box is for the order (on it, size change, colour change, not on it), for the scan line. */
+  const orderBoxVerdict = (lines: BillLine[], raw: string): { ok: boolean; kind: BoxVerdict['kind']; text: string } | null => {
+    const o = orderRef.current
+    const b = readBoxLabel(raw)
+    if (!o || !b.ok) return null
+    const v = checkBox(o.items, boxesOf(lines), { articleCode: b.box.articleCode, sizeLabel: b.box.sizeLabel, colourCode: b.box.colourCode })
+    const where = (colour: string) => `size ${b.box.sizeLabel}${colour ? ` ${colour}` : ''}`
+    switch (v.kind) {
+      case 'ok': return { ok: true, kind: v.kind, text: `On the order: ${where(v.colour)} ${v.got} of ${v.ordered}${v.got >= v.ordered ? ' ✓' : ''}` }
+      case 'more': return { ok: false, kind: v.kind, text: `More than ordered: ${where(v.colour)}, ordered ${v.ordered}` }
+      case 'size': return { ok: false, kind: v.kind, text: `Size change: ordered ${v.colour ? `${v.colour} ` : ''}size ${v.orderedSizes.join(', ')} — this box is ${b.box.sizeLabel}` }
+      case 'colour': return { ok: false, kind: v.kind, text: `Colour change: ordered ${v.orderedColours.filter(Boolean).join(', ') || 'another colour'} — this box is ${b.box.colourCode || 'no colour'}` }
+      case 'notOrdered': return { ok: false, kind: v.kind, text: 'Not on the order' }
+    }
+  }
+  const [orderError, setOrderError] = useState('')
+  function vendorOfOrder(o: OrderForDirectBill['order']): BillingVendor {
+    return {
+      id: o.retailerId ?? `order-${o.id}`, name: o.shopkeeperName, code: null,
+      phone: o.shopkeeperPhone, address: o.shopkeeperAddress, taxType: o.taxType ?? 'intra_state',
+    }
+  }
+  const orderVendor = useMemo<BillingVendor | null>(() => order ? vendorOfOrder(order.order) : null, [order])
+  useEffect(() => {
+    if (orderId == null) return
+    let live = true
+    openDirectBillForOrder(orderId).then((r) => {
+      if (!live) return
+      setOrder(r)
+      orderRef.current = r
+      draftIdRef.current = r.draftId
+      draftPromiseRef.current = Promise.resolve(r.draftId)
+      setDraftId(r.draftId)
+      applyDraft(r.draft, false)
+      // The bill opens as the order is marked (owner, 10 Dec 2026; lib/orders/bill-as.ts): Shayona = the
+      // party's GST type, Sai = without GST, Cash = walk-in. The biller can still change it.
+      const start = billStartFor(r.order.billAs, r.order.taxType)
+      if (start.walkIn) toggleWalkIn(true)
+      else { chooseVendor(vendorOfOrder(r.order)); setTaxType(start.taxType) }
+      // The biller names who picked it from the box (owner, 7 Dec 2026): no picker carried from the order.
+      setPickedBy('')
+      setHelpers([])
+      if (r.draft.scans.length) showSuccess(`Carried on: ${r.draft.scans.length} box(es) already scanned for this order`)
+    }).catch((e) => { if (live) setOrderError(errMsg(e)) })
+    return () => { live = false }
+  }, [orderId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Admin Edit bill: the billed bill, its boxes and hand pairs, and the edit's draft (owner, 1 Dec 2026) ──
+  const [editInfo, setEditInfo] = useState<BillEditInfo | null>(null)
+  const [editError, setEditError] = useState('')
+  /** Boxes on the bill when the edit opened (labels). Taking one off is only marked until Save. */
+  const onBillRef = useRef<Set<string>>(new Set())
+  const [removedOnBill, setRemovedOnBill] = useState<string[]>([])
+  const removedOnBillRef = useRef<string[]>([])
+  function setRemoved(next: string[]) { removedOnBillRef.current = next; setRemovedOnBill(next) }
+  useEffect(() => {
+    if (editOrderId == null) return
+    let live = true
+    openAdminBillEditor(editOrderId).then((r) => {
+      if (!live) return
+      const b = r.bill
+      setEditInfo(b)
+      onBillRef.current = new Set(r.onBill.map((x) => x.raw))
+      setRemoved([])
+      draftIdRef.current = r.draft.id
+      draftPromiseRef.current = Promise.resolve(r.draft.id)
+      setDraftId(r.draft.id)
+      // The boxes on the bill, then the boxes scanned in this edit and the pairs added by hand.
+      applyDraft({ ...r.draft, scans: [...r.onBill.map((x, i) => ({ id: -1 - i, clientEventId: '', raw: x.raw, articleCode: x.articleCode, mrp: x.mrp, inStock: x.inStock })), ...r.draft.scans] }, false)
+      if (b.walkIn) {
+        toggleWalkIn(true)
+        setWalkName(b.walkIn.name); setWalkPhone(b.walkIn.phone); setWalkPaid(b.walkIn.paidMode); setWalkDisc(String(b.walkIn.discountPct))
+        setWalkRecv(b.walkIn.receivedRupees == null ? '' : String(b.walkIn.receivedRupees))
+      } else {
+        // An edit left open may already have another party chosen (saved on its draft).
+        const moved = r.resumed && r.draft.shopkeeperName && r.draft.shopkeeperName !== b.shopkeeperName ? safeVendors.find((v) => v.name === r.draft.shopkeeperName) : undefined
+        chooseVendor(moved ?? safeVendors.find((v) => v.id === b.retailerId)
+          ?? { id: b.retailerId ?? `bill-${b.orderId}`, name: b.shopkeeperName, code: null, phone: b.shopkeeperPhone, address: b.shopkeeperAddress, taxType: b.taxType })
+        if (!moved) setTaxType(b.taxType)
+      }
+      // The bill's own discount and GST rates (kept, whatever the Master defaults are now).
+      setRateEdits({ discountPct: String(b.rates.discountPct), cgstPct: String(b.rates.cgstPct), sgstPct: String(b.rates.sgstPct), igstPct: String(b.rates.igstPct) })
+      setPickedBy(b.pickerId ?? '')
+      setHelpers(b.helpers.map((x) => ({ pickerId: x.pickerId, pairs: String(x.pairs) })))
+      setBundles(b.bundles ? String(b.bundles) : '')
+      setCartons(b.cartons ? String(b.cartons) : '')
+      showSuccess(r.resumed && r.draft.scans.length
+        ? `Carried on: the edit left open has ${r.draft.scans.length} new box(es) scanned.`
+        : `Editing bill ${b.billNo}. Nothing changes until you tap Save changes.`)
+    }).catch((e) => { if (live) setEditError(errMsg(e)) })
+    return () => { live = false }
+  }, [editOrderId])
+
+  /**
+   * Take boxes off the bill. In an edit, a box that was on the bill is only marked (applied on Save);
+   * a box scanned on this screen is freed on the server at once.
+   */
+  async function takeOffBoxes(raws: string[]): Promise<void> {
+    const marked = isEdit ? raws.filter((r) => onBillRef.current.has(r)) : []
+    const scanned = raws.filter((r) => !marked.includes(r))
+    if (directBill && draftIdRef.current && scanned.length) await removeFromDirectBill(draftIdRef.current, scanned)
+    if (marked.length) setRemoved([...removedOnBillRef.current, ...marked.filter((r) => !removedOnBillRef.current.includes(r))])
+  }
+
   /** The server draft for this bill, created on first need (one request even if called twice). */
   function ensureDraft(): Promise<number> {
     if (draftIdRef.current) return Promise.resolve(draftIdRef.current)
+    if (isEdit) return Promise.reject(new Error(editError || 'The bill is still loading.'))
     if (!draftPromiseRef.current) {
-      draftPromiseRef.current = startDirectBillDraft({})
+      draftPromiseRef.current = (orderId != null ? openDirectBillForOrder(orderId).then((r) => r.draftId) : startDirectBillDraft({}))
         .then((id) => { draftIdRef.current = id; setDraftId(id); return id })
         .catch((e) => { draftPromiseRef.current = null; throw e })
     }
@@ -419,11 +620,17 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
     articleNotedRef.current = new Set()
     commitLines([])
     setTouched({})
-    chooseVendor(null)
+    // An order keeps its retailer; the picker is always chosen on the bill (7 Dec 2026).
+    if (forOrder) { chooseVendor(orderVendor); setPickedBy('') }
+    else { chooseVendor(null); setPickedBy('') }
+    setHelpers([])
+    setBundles('')
+    setCartons('')
+    setMatchOrderId(null)
     toggleWalkIn(false)
     setRateEdits({})
-    setPickedBy('')
     setLineDiscPct(30)
+    setOwnDisc({})
     draftIdRef.current = null
     draftPromiseRef.current = null
     setDraftId(null)
@@ -434,6 +641,21 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
     if (pendingScans > 0) { showWarning('Still saving scans — try again in a moment.'); return }
     try {
       const d = await openDirectBillDraft(id)
+      draftIdRef.current = id
+      draftPromiseRef.current = Promise.resolve(id)
+      setDraftId(id)
+      applyDraft(d, true)
+      showSuccess(`Draft resumed: ${d.scans.length} boxes`)
+    } catch (e) {
+      showError(errMsg(e))
+      refreshDrafts()
+    }
+  }
+
+  /** Put a saved draft on the screen: its boxes and hand-typed lines, retailer and discount. */
+  function applyDraft(d: DraftDetail, setVendor: boolean) {
+    {
+      const id = d.id
       const lines: BillLine[] = []
       // Saved order of scans: the line scanned last shows first on screen.
       const ranks: Record<string, number> = {}
@@ -442,7 +664,7 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
         const key = lineKey(art, mrp)
         ranks[key] = ++seq
         let l = lines.find((x) => x.key === key)
-        if (!l) { l = { key, artNumber: art, mrp, division, qty: 0, boxCodes: [], notInStock: 0 }; lines.push(l) }
+        if (!l) { l = { key, artNumber: art, mrp, division, qty: 0, boxCodes: [], notInStock: 0, hand: [] }; lines.push(l) }
         l.qty += qty
         if (raw) { l.boxCodes.push(raw); if (!inStock) l.notInStock++ }
       }
@@ -450,21 +672,21 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
         const p = isValidWarehouseQr(sc.raw) ? parseQr(sc.raw) : null
         put(p?.articleCode || sc.articleCode, p?.mrp ?? sc.mrp ?? 0, p?.division ?? '', 1, sc.raw, sc.inStock)
       }
-      for (const m of d.manualLines) put(m.artNumber, m.mrp, '', m.qty, null, true)
-      draftIdRef.current = id
-      draftPromiseRef.current = Promise.resolve(id)
-      setDraftId(id)
+      for (const m of d.manualLines) {
+        put(m.artNumber, m.mrp, '', m.qty, null, true)
+        const l = lines.find(x => x.key === lineKey(m.artNumber, m.mrp))
+        if (l) l.hand = addHand(l.hand, m.size ?? '', m.colour ?? '', m.qty)
+      }
       setTouched(ranks)
       commitLines(lines)
-      const v = safeVendors.find((x) => x.name === d.shopkeeperName)
-        ?? (d.shopkeeperName ? { id: `draft-${id}`, name: d.shopkeeperName, code: null, phone: d.shopkeeperPhone, address: d.shopkeeperAddress, taxType: 'intra_state' as const } : null)
-      if (v) toggleWalkIn(false)
-      chooseVendor(v)
+      if (setVendor) {
+        const v = safeVendors.find((x) => x.name === d.shopkeeperName)
+          ?? (d.shopkeeperName ? { id: `draft-${id}`, name: d.shopkeeperName, code: null, phone: d.shopkeeperPhone, address: d.shopkeeperAddress, taxType: 'intra_state' as const } : null)
+        if (v) toggleWalkIn(false)
+        chooseVendor(v)
+      }
       setLineDiscPct(d.lineDiscPct)
-      showSuccess(`Draft resumed: ${d.scans.length} boxes`)
-    } catch (e) {
-      showError(errMsg(e))
-      refreshDrafts()
+      setOwnDisc(d.lineDiscounts ?? {})
     }
   }
 
@@ -532,6 +754,8 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   const [manualArt, setManualArt] = useState('')
   const [manualMrp, setManualMrp] = useState('')
   const [manualQty, setManualQty] = useState<number | ''>(1)
+  const [manualSize, setManualSize] = useState('')
+  const [manualColour, setManualColour] = useState('')
 
   // Article search for manual entry
   const [artQuery, setArtQuery] = useState('')
@@ -566,10 +790,8 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
     const last = lastAdded
     if (!last) return
     setLastAdded(null)
-    if (directBill && draftIdRef.current) {
-      try { await removeFromDirectBill(draftIdRef.current, [last.raw]) }
-      catch (e) { showError(`Could not undo: ${errMsg(e)}`); return }
-    }
+    try { await takeOffBoxes([last.raw]) }
+    catch (e) { showError(`Could not undo: ${errMsg(e)}`); return }
     dropBox(last.key, last.raw)
     showWarning('Last scan removed from the bill.')
     focusScan()
@@ -579,15 +801,16 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   async function decrementLine(key: string) {
     const line = billLinesRef.current.find(l => l.key === key)
     if (!line) return
-    if (line.qty > line.boxCodes.length) {
-      commitLines(billLinesRef.current.map(l => (l.key === key ? { ...l, qty: l.qty - 1 } : l)).filter(l => l.qty > 0))
+    if (line.hand.length) {
+      // A box added by hand goes first (the last one added).
+      const last = line.hand.length - 1
+      const hand = line.hand.map((h, n) => (n === last ? { ...h, qty: h.qty - 1 } : h)).filter(h => h.qty > 0)
+      commitLines(billLinesRef.current.map(l => (l.key === key ? { ...l, qty: l.qty - 1, hand } : l)).filter(l => l.qty > 0))
       return
     }
     const raw = line.boxCodes[line.boxCodes.length - 1]
-    if (directBill && draftIdRef.current) {
-      try { await removeFromDirectBill(draftIdRef.current, [raw]) }
-      catch (e) { showError(`Could not remove: ${errMsg(e)}`); return }
-    }
+    try { await takeOffBoxes([raw]) }
+    catch (e) { showError(`Could not remove: ${errMsg(e)}`); return }
     if (lastAdded?.raw === raw) setLastAdded(null)
     dropBox(key, raw)
   }
@@ -608,33 +831,46 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
       playAlreadyScanned()
       return
     }
+    // Edit bill: a box taken off the bill and scanned again simply goes back on (nothing to save yet).
+    const back = isEdit ? removedOnBillRef.current.find(r => (r.split('-').pop() ?? r) === boxCode) : undefined
+    const raw = back ?? rawQr
+    if (back) setRemoved(removedOnBillRef.current.filter(r => r !== back))
     const existing = prev.find(l => l.key === key)
+    // ⚡ Order: is this box on the order? Said at once (owner, 4 Dec 2026), checked before it is added.
+    const orderSays = back ? null : orderBoxVerdict(prev, raw)
     commitLines(existing
-      ? prev.map(l => l.key === key ? { ...l, qty: l.qty + 1, boxCodes: [...l.boxCodes, rawQr] } : l)
-      : [...prev, { key, artNumber: art, mrp, division, qty: 1, boxCodes: [rawQr], notInStock: 0 }])
-    showSuccess(existing ? `+1 box: ${art} @ ₹${mrp.toFixed(2)} (now ${(existing.qty + 1)} boxes)` : `Added: ${art} @ ₹${mrp.toFixed(2)}`)
-    setLastAdded({ key, raw: rawQr })
+      ? prev.map(l => l.key === key ? { ...l, qty: l.qty + 1, boxCodes: [...l.boxCodes, raw] } : l)
+      : [...prev, { key, artNumber: art, mrp, division, qty: 1, boxCodes: [raw], notInStock: 0, hand: [] }])
+    const added = back ? `Back on the bill: ${art} @ ₹${mrp.toFixed(2)}` : existing ? `+1 box: ${art} @ ₹${mrp.toFixed(2)} (now ${(existing.qty + 1)} boxes)` : `Added: ${art} @ ₹${mrp.toFixed(2)}`
+    setLastAdded({ key, raw })
     touchLine(key)
-    playScanOk()
-    if (directBill) void persistScan(key, rawQr, art)
+    // Still on the bill; the biller decides (Undo takes it off).
+    const mrpWarn = back ? null : orderMrpWarning(art, mrp)
+    const warn = [orderSays && !orderSays.ok ? orderSays.text : '', mrpWarn ?? ''].filter(Boolean)
+    // Own sound per mistake (owner, 5 Dec 2026): wrong colour, else wrong pair (size / not ordered / more / MRP).
+    if (warn.length) { showWarning(`${added} · ${warn.join(' · ')}`); if (orderSays?.kind === 'colour') playWrongColour(); else playWrongPair() }
+    else { showSuccess(orderSays ? `${added} · ${orderSays.text}` : added); playScanOk() }
+    if (directBill && !back) void persistScan(key, raw, art)
   }
 
-  function addManualLine(art: string, mrp: number, division: string, qty: number) {
+  function addManualLine(art: string, mrp: number, division: string, qty: number, size = '', colour = '') {
     const key = lineKey(art, mrp)
     const prev = billLinesRef.current
     const existing = prev.find(l => l.key === key)
     commitLines(existing
-      ? prev.map(l => l.key === key ? { ...l, qty: l.qty + qty } : l)
-      : [...prev, { key, artNumber: art, mrp, division, qty, boxCodes: [], notInStock: 0 }])
+      ? prev.map(l => l.key === key ? { ...l, qty: l.qty + qty, hand: addHand(l.hand, size, colour, qty) } : l)
+      : [...prev, { key, artNumber: art, mrp, division, qty, boxCodes: [], notInStock: 0, hand: [{ size, colour, qty }] }])
     touchLine(key)
-    showSuccess(`Added ${qty}× ${art} @ ₹${mrp.toFixed(2)}`)
+    const mrpWarn = orderMrpWarning(art, mrp)
+    if (mrpWarn) showWarning(`Added ${qty}× ${art} @ ₹${mrp.toFixed(2)} · ${mrpWarn}`)
+    else showSuccess(`Added ${qty}× ${art} @ ₹${mrp.toFixed(2)}`)
   }
 
   async function removeLine(key: string) {
     setDeleteTarget(null)
     const line = billLinesRef.current.find(l => l.key === key)
-    if (directBill && draftIdRef.current && line && line.boxCodes.length) {
-      try { await removeFromDirectBill(draftIdRef.current, line.boxCodes) }
+    if (line && line.boxCodes.length) {
+      try { await takeOffBoxes(line.boxCodes) }
       catch (e) { showError(`Could not remove: ${errMsg(e)}`); return }
     }
     commitLines(billLinesRef.current.filter(l => l.key !== key))
@@ -643,9 +879,11 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   async function clearBill() {
     setDeleteTarget(null)
     // Direct Billing: "Clear All" discards the saved draft and frees its boxes.
+    // Edit bill: throws the edit away (boxes scanned in it are freed); the bill stays as it was.
     if (directBill && draftIdRef.current) {
       try { await discardDirectBillDraft(draftIdRef.current) }
       catch (e) { showError(`Could not clear: ${errMsg(e)}`); return }
+      if (isEdit) { onEditDiscarded?.(); return }
       resetLocal()
       return
     }
@@ -779,8 +1017,10 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
     const mrp = parseFloat(manualMrp) || 0
     const qty = Number(manualQty) || 1
     if (!art) { showError('Article number is required.'); return }
-    addManualLine(art, mrp, '', qty)
+    addManualLine(art, mrp, '', qty, manualSize.trim().toUpperCase(), manualColour.trim().toUpperCase())
     setManualQty(1)
+    setManualSize('')
+    setManualColour('')
     setManualArt('')
     setArtQuery('')
     setArtSelected(false)
@@ -805,21 +1045,67 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
     if (billLines.length === 0) { showError('No items scanned yet.'); return }
 
     // Build MrpLine[] from billLines (each BillLine already has artNumber + mrp + qty)
-    const lines = billLines.map(l => ({ artNumber: l.artNumber, mrp: l.mrp, qty: l.qty }))
+    const lines = billLines.map(l => ({ artNumber: l.artNumber, mrp: l.mrp, qty: l.qty, disc: rowDisc(l) }))
+
+    // Helpers (two or more pickers): checked here too, so the biller hears it before saving.
+    const helpersOut = helpers.map(h => ({ pickerId: h.pickerId, pairs: Math.floor(Number(h.pairs)) }))
+    if (directBill && helpersOut.length) {
+      if (!pickedBy) { showError('Choose the main picker first (Picked by).'); return }
+      if (helpersOut.some(h => !h.pickerId)) { showError('Choose who helped, or take the helper off.'); return }
+      if (helpersOut.some(h => !(h.pairs > 0))) { showError('Type the pairs each helper picked.'); return }
+      const billPairs = billLines.reduce((t, l) => t + l.qty, 0)
+      if (helperPairs >= billPairs) { showError(`Helpers have ${helperPairs} pairs but the bill has ${billPairs}. The main picker must keep some.`); return }
+    }
+
+    // Admin Edit bill: everything on the screen goes onto the bill (same date) in one save.
+    if (isEdit) {
+      if (pendingScans > 0) { showWarning('Still saving scans — try again in a moment.'); return }
+      setIsSaving(true)
+      try {
+        const id = await ensureDraft()
+        const remove = removedOnBillRef.current
+        const retailerId = selectedVendor && !/^(bill|draft|order)-/.test(selectedVendor.id) ? selectedVendor.id : undefined
+        const res = await saveAdminBillEditor(id, draftHeader(), walkIn
+          ? { pickerId: pickedBy, helpers: helpersOut, walkIn: { name: walkName.trim(), phone: walkPhone.trim(), paidMode: walkPaid as 'cash' | 'upi', discountPct: walkDiscNum, receivedRupees: walkRecvUse }, remove, bundles: bundlesNum, cartons: cartonsNum }
+          : { pickerId: pickedBy, helpers: helpersOut, retailerId, taxType, rates: rated.rates, overrideCredit: allowHeld, remove, bundles: bundlesNum, cartons: cartonsNum })
+        onBillEdited?.(res)
+      } catch (e) {
+        showError(`Not saved: ${errMsg(e)} Your changes are still on this screen.`)
+      } finally {
+        setIsSaving(false)
+      }
+      return
+    }
 
     // Direct Billing: generate from the saved draft (takes the boxes out of stock), then Receipts.
     if (onBillGenerated) {
       if (pendingScans > 0) { showWarning('Still saving scans — try again in a moment.'); return }
+      // ⚡ Order: different from the order → ask first (short pairs stay marked on the order).
+      if (receipt && (receipt.short.length || receipt.extra.length)) {
+        const parts = [
+          receipt.short.length ? `${orderedPairs - receivedPairs} pair(s) short on ${receipt.short.length} line(s) — they stay marked on the order` : '',
+          extraBoxes ? `${extraBoxes} box(es) not on the order — billed as extra` : '',
+        ].filter(Boolean)
+        if (!(await askConfirm({ message: `This bill differs from the order: ${parts.join('; ')}. Bill it like this?`, confirmLabel: 'Bill it' }))) return
+      }
+      // The party has an open order and it is not chosen: ask once, the order would stay open for picking.
+      const matchOn = !walkIn && matchOrderId != null && partyOrders.some(o => o.id === matchOrderId) ? matchOrderId : undefined
+      const waiting = !walkIn && matchOn == null ? partyOrders.filter(o => o.boxesElsewhere === 0) : []
+      if (waiting.length && !(await askConfirm({
+        message: `${selectedVendor?.name ?? 'This party'} has an open order ${waiting.map(o => o.orderNumber).join(', ')}. Make this bill without it? The order stays open for picking — or go back and tap "Bill on ${waiting[0].orderNumber}".`,
+        confirmLabel: 'Bill without the order',
+      }))) return
       setIsSaving(true)
       try {
         const id = await ensureDraft()
         const header = draftHeader()
         const res = await generateDirectBillFromDraft(id, header, walkIn
-          ? { pickerId: pickedBy, walkIn: { name: walkName.trim(), phone: walkPhone.trim(), paidMode: walkPaid as 'cash' | 'upi', discountPct: walkDiscNum } }
-          : { pickerId: pickedBy, taxType, ...(rated.changed ? { rates: rated.rates } : {}), overrideCredit: allowHeld })
+          ? { pickerId: pickedBy, helpers: helpersOut, walkIn: { name: walkName.trim(), phone: walkPhone.trim(), paidMode: walkPaid as 'cash' | 'upi', discountPct: walkDiscNum, receivedRupees: walkRecvUse }, bundles: bundlesNum, cartons: cartonsNum }
+          : { pickerId: pickedBy, helpers: helpersOut, taxType, ...(rated.changed ? { rates: rated.rates } : {}), overrideCredit: allowHeld, bundles: bundlesNum, cartons: cartonsNum, matchOrderId: matchOn })
         onBillGenerated(walkIn
           ? { ...res, shopkeeperName: walkName.trim(), shopkeeperPhone: walkPhone.trim() || null, shopkeeperAddress: null }
           : { ...res, shopkeeperName: header.shopkeeperName, shopkeeperPhone: header.shopkeeperPhone, shopkeeperAddress: header.shopkeeperAddress })
+        if (forOrder) return // the order is billed; the screen closes
         resetLocal()
         if (res.stock.unscanned_dispatch > 0) showWarning(`Bill ${res.orderNumber} saved. ${res.stock.unscanned_dispatch} box(es) went out as Unscanned dispatch.`)
       } catch (e) {
@@ -830,7 +1116,7 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
       return
     }
 
-    // Standalone /billing page — open print window directly
+    // Standalone /billing page — the bill in the print preview (3 Dec 2026; before: a pop-up window)
     if (!selectedVendor) return
     const html = buildInvoiceHtml({
       vendor: {
@@ -838,26 +1124,78 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
         phone:   selectedVendor.phone,
         area:    selectedVendor.code,
         address: selectedVendor.address,
+        gstin:   selectedVendor.gst,
       },
-      order:       { orderNumber: '', billedAt: new Date() },
+      order:       { orderNumber: '', billedAt: new Date(), bundles: bundlesNum, cartons: cartonsNum },
       lines,
       lineDiscPct: LINE_DISC_PCT,
       template:    billTemplate,
     })
 
-    const win = window.open('', '_blank', 'width=860,height=1000')
-    if (!win) { showError('Pop-up blocked. Please allow pop-ups for this site.'); return }
-    win.document.write(html); win.document.close(); win.focus()
-    win.onload = () => win.print()
+    openPrintPreview(billsTitle([{ vendor: selectedVendor, order: { orderNumber: '' } }])).show(html)
   }
 
   // Per-unit column discount — user-configurable via the Bill tab input
   const [lineDiscPct, setLineDiscPct] = useState<number | ''>(30)
   const LINE_DISC_PCT = lineDiscPct === '' ? 30 : Number(lineDiscPct)
 
+  // Item-wise discount (owner, 2 Dec 2026): a row may have its own %; rows not changed follow the
+  // bill's Disc % above. Key: lineDiscKey(article, MRP). '' = being typed (the bill's % meanwhile).
+  const [ownDisc, setOwnDisc] = useState<Record<string, number | ''>>({})
+  // Billing an order (owner, 7 Dec 2026): an article with a Disc % in the order's note starts at that
+  // % instead of the bill's; the row can still be changed like any other. The order is the one opened
+  // here (⚡) or the one chosen with "Bill on ORD-…" (its notes come with the party's open orders;
+  // its rows are matched to the notes by article name).
+  const billingNotes = useMemo((): { notes: ArticleNotes; items: { artNumber: string; artCode?: string | null }[] } | null => {
+    if (order) return { notes: order.order.articleNotes, items: order.items }
+    const m = !walkIn && matchOrderId != null ? partyOrders.find(o => o.id === matchOrderId) : undefined
+    return m ? { notes: m.articleNotes, items: Object.keys(m.articleNotes).map(artNumber => ({ artNumber })) } : null
+  }, [order, walkIn, matchOrderId, partyOrders])
+  function noteDisc(l: { artNumber: string }): number | null {
+    return billingNotes ? noteDiscFor(billingNotes.notes, billingNotes.items, l.artNumber) : null
+  }
+  /** A row's % when not changed by hand: the order note's, else the bill's. */
+  function baseDisc(l: { artNumber: string }): number {
+    return noteDisc(l) ?? LINE_DISC_PCT
+  }
+  function rowDisc(l: { artNumber: string; mrp: number }): number {
+    const v = ownDisc[lineDiscKey(l.artNumber, l.mrp)]
+    return v === undefined || v === '' ? baseDisc(l) : v
+  }
+  function setRowDisc(l: { artNumber: string; mrp: number }, raw: string) {
+    const k = lineDiscKey(l.artNumber, l.mrp)
+    setOwnDisc(prev => {
+      const next = { ...prev }
+      if (raw === '') next[k] = ''
+      else next[k] = Math.min(100, Math.max(0, Math.round((parseFloat(raw) || 0) * 100) / 100))
+      return next
+    })
+  }
+  /** On leaving the box: empty or the same as the row's base % (note's, else bill's) → the row follows it again. */
+  function settleRowDisc(l: { artNumber: string; mrp: number }) {
+    const k = lineDiscKey(l.artNumber, l.mrp)
+    const base = baseDisc(l)
+    setOwnDisc(prev => {
+      const v = prev[k]
+      if (v === undefined || (v !== '' && v !== base)) return prev
+      const next = { ...prev }; delete next[k]; return next
+    })
+  }
+  // Saved with the draft and the bill: only rows still on the bill whose % differs from the bill's
+  // (an order note's Disc % included).
+  const lineDiscountsForServer = useMemo(() => {
+    const out: Record<string, number> = {}
+    for (const l of billLines) {
+      const v = rowDisc(l)
+      if (v !== LINE_DISC_PCT) out[lineDiscKey(l.artNumber, l.mrp)] = v
+    }
+    return out
+  }, [billLines, ownDisc, LINE_DISC_PCT, billingNotes])
+  const discountedLines = useMemo(() => billLines.map(l => ({ ...l, disc: rowDisc(l) })), [billLines, ownDisc, LINE_DISC_PCT, billingNotes])
+
   // ── Direct Billing: keep the draft's retailer, discount and hand-typed lines saved ──
   const manualLinesForServer = useMemo(
-    () => billLines.map(l => ({ artNumber: l.artNumber, mrp: l.mrp, qty: l.qty - l.boxCodes.length })).filter(l => l.qty > 0),
+    () => billLines.flatMap(l => l.hand.map(h => ({ artNumber: l.artNumber, mrp: l.mrp, qty: h.qty, ...(h.size ? { size: h.size } : {}), ...(h.colour ? { colour: h.colour } : {}) }))).filter(l => l.qty > 0),
     [billLines],
   )
   function draftHeader(): DraftHeader {
@@ -866,19 +1204,78 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
       shopkeeperPhone: selectedVendor?.phone ?? null,
       shopkeeperAddress: selectedVendor?.address ?? null,
       lineDiscPct: LINE_DISC_PCT,
+      lineDiscounts: lineDiscountsForServer,
       manualLines: manualLinesForServer,
     }
   }
   const headerKey = JSON.stringify(draftHeader())
+  // A header change waiting for its 700 ms save; "Save as draft & new" sends it at once.
+  const unsavedHeaderRef = useRef<DraftHeader | null>(null)
   useEffect(() => {
     if (!directBill) return
-    if (!draftIdRef.current && !selectedVendor && manualLinesForServer.length === 0) return
+    if (!draftIdRef.current && !selectedVendor && manualLinesForServer.length === 0) { unsavedHeaderRef.current = null; return }
     const header = JSON.parse(headerKey) as DraftHeader
+    unsavedHeaderRef.current = header
     const t = setTimeout(() => {
+      if (unsavedHeaderRef.current === header) unsavedHeaderRef.current = null
       ensureDraft().then((id) => saveDirectBillDraft(id, header)).catch(() => { /* retried on the next change; generate reports errors */ })
     }, 700)
     return () => clearTimeout(t)
   }, [headerKey])
+
+  /** Keep this bill as a saved draft and start an empty one (Direct Billing, not an order). */
+  const [savingDraft, setSavingDraft] = useState(false)
+  async function saveDraftAndNew() {
+    if (pendingScans > 0) { showWarning('Still saving scans — try again in a moment.'); return }
+    setSavingDraft(true)
+    try {
+      const header = unsavedHeaderRef.current
+      if (header) {
+        const id = await ensureDraft()
+        await saveDirectBillDraft(id, header)
+        unsavedHeaderRef.current = null
+      }
+      const id = draftIdRef.current
+      resetLocal()
+      showSuccess(id != null ? `Saved as draft #${id}. New bill started.` : 'New bill started.')
+    } catch (e) {
+      showError(`Draft not saved: ${errMsg(e)}`)
+    } finally {
+      setSavingDraft(false)
+      focusScan()
+    }
+  }
+  const canSaveDraft = directBill && !forOrder && (billLines.length > 0 || selectedVendor != null) && pendingScans === 0 && !isSaving && !savingDraft
+
+  /**
+   * "Bill on ORD-…" (owner, 9 Dec 2026): open the order's billing screen. The boxes and hand pairs on
+   * this bill go with it (the draft becomes the order's); this screen starts empty again.
+   * 1 request (+1 if a header change was waiting), then the order screen loads as usual.
+   */
+  const [openingOrderId, setOpeningOrderId] = useState<number | null>(null)
+  async function openOnOrder(o: OpenPartyOrder) {
+    if (!onOpenOrder || !partyId || !selectedVendor) return
+    if (pendingScans > 0) { showWarning('Still saving scans — try again in a moment.'); return }
+    setOpeningOrderId(o.id)
+    try {
+      const header = unsavedHeaderRef.current
+      if (header) {
+        const id = await ensureDraft()
+        await saveDirectBillDraft(id, header)
+        unsavedHeaderRef.current = null
+      } else if (draftPromiseRef.current && !draftIdRef.current) {
+        await draftPromiseRef.current
+      }
+      if (draftIdRef.current) await moveDirectBillToOrder(draftIdRef.current, o.id, partyId)
+      const party = selectedVendor.name
+      resetLocal()
+      onOpenOrder({ id: o.id, orderNumber: o.orderNumber, shopkeeperName: party })
+    } catch (e) {
+      showError(`Could not open ${o.orderNumber}: ${errMsg(e)}`)
+    } finally {
+      setOpeningOrderId(null)
+    }
+  }
 
   const totalQty   = billLines.reduce((s, l) => s + l.qty, 0)
   // Same arithmetic as the saved and printed bill (lib/billing/bill-totals.ts), for the chosen bill type.
@@ -886,13 +1283,34 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   const walkDiscOk = walkDisc.trim() !== '' && Number.isFinite(walkDiscNum) && walkDiscNum >= 0 && walkDiscNum <= 100
   const billTax: TaxType = walkIn ? 'untaxed' : taxType
   const rated = resolveRates(taxType, rateDefaults, rateEdits)
-  const amounts = amountsFromTotals(
-    computeBillTotals(billLines, LINE_DISC_PCT, billTax, walkIn ? { discountBp: toBp(walkDiscOk ? walkDiscNum : 0) } : ratesBp(rated.rates)),
-    billTax, walkIn,
-  )
+  const workedTotals = computeBillTotals(discountedLines, LINE_DISC_PCT, billTax, walkIn ? { discountBp: toBp(walkDiscOk ? walkDiscNum : 0) } : ratesBp(rated.rates))
+  // Amount received (walk-in): whole rupees; the bill total becomes it when it fits (same check as the server).
+  const walkRecvNum = walkIn && walkRecv.trim() !== '' ? Number(walkRecv) : null
+  const walkRecvWhy = walkRecvNum == null ? null
+    : !Number.isInteger(walkRecvNum) || walkRecvNum <= 0 ? 'Amount received must be whole rupees.'
+    : workedTotals.netPaise > 0 ? receivedProblem(workedTotals, walkRecvNum * 100) : null
+  const walkRecvUse = walkRecvNum != null && !walkRecvWhy && workedTotals.netPaise > 0 ? walkRecvNum : null
+  const amounts = amountsFromTotals(walkRecvUse != null ? withReceived(workedTotals, walkRecvUse * 100) : workedTotals, billTax, walkIn)
   const totalRows = billTotalRows(amounts)
 
   const otherDrafts = drafts.filter(d => d.id !== draftId)
+
+  // ⚡ Order: ordered pairs against the boxes on the bill (same rule as the server, lib/billing/order-receipt.ts).
+  const { receipt, check } = useMemo(() => {
+    if (!order) return { receipt: null, check: null }
+    const boxes = boxesOf(billLines)
+    return { receipt: matchBoxesToOrder(order.items, boxes), check: orderCheck(order.items, boxes) }
+  }, [order, billLines])
+  const orderedPairs = order ? order.items.reduce((t, i) => t + i.quantityOrdered, 0) : 0
+  const receivedPairs = receipt ? [...receipt.received.values()].reduce((t, n) => t + n, 0) : 0
+  const extraBoxes = receipt ? receipt.extra.reduce((t, e) => t + e.qty, 0) : 0
+
+  // Order check (owner, 4 Dec 2026): the card of the box just scanned is marked in the panel.
+  const lastCheckKey = useMemo(() => {
+    if (!order || !lastAdded) return null
+    const b = readBoxLabel(lastAdded.raw)
+    return b.ok ? checkKeyOf(order.items, b.box.articleCode) ?? NOT_ORDERED_KEY : null
+  }, [order, lastAdded])
 
   // ── Render ─────────────────────────────────────────────────────────────────
   // Designed for the biller (owner, 20 Nov 2026): the Scan box keeps the cursor so a USB / Bluetooth
@@ -901,10 +1319,15 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
   // Undo stays available while the last added box is still on the bill (also after a warning).
   const canUndo = !!lastAdded && billLines.some(l => l.boxCodes.includes(lastAdded.raw))
   const needsPicker = directBill && !pickedBy
-  const partyHint = walkIn
-    ? (!walkName.trim() ? 'Type the customer\'s name.' : !walkPaid ? 'Choose how the customer paid: cash or UPI.' : !walkDiscOk ? 'Bill discount must be 0 to 100 %.' : '')
+  // Edit bill: the credit hold applies only when the bill moves to another party.
+  const creditApplies = !isEdit || (selectedVendor?.id ?? null) !== (editInfo?.retailerId ?? null)
+  const partyHint = isEdit && !editInfo ? (editError || 'Loading the bill…')
+    : walkIn
+    ? (!walkName.trim() ? 'Type the customer\'s name.' : !walkPaid ? 'Choose how the customer paid: cash or UPI.' : !walkDiscOk ? 'Bill discount must be 0 to 100 %.' : walkRecvWhy ?? '')
+    : forOrder && !order ? (orderError || 'Loading the order…')
+    : forOrder && !order?.order.retailerId ? `"${order?.order.shopkeeperName}" is not in the retailer master. Add the party in Master → Retailers, then bill.`
     : (!selectedVendor ? 'Choose the retailer to generate the bill.'
-      : credit?.blocked && !allowHeld ? (credit.canOverride ? 'Credit hold: tick "Allow anyway" to bill this party.' : 'Credit hold: this party must pay first, or ask an admin.')
+      : creditApplies && credit?.blocked && !allowHeld ? (credit.canOverride ? 'Credit hold: tick "Allow anyway" to bill this party.' : 'Credit hold: this party must pay first, or ask an admin.')
       : rated.error)
   const canGenerate = !partyHint && !needsPicker && billLines.length > 0 && !isSaving && pendingScans === 0
   const generateHint = partyHint ? partyHint
@@ -942,6 +1365,20 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
                   <input id="walk-phone" value={walkPhone} onChange={e => setWalkPhone(e.target.value)} maxLength={40} inputMode="tel" autoComplete="off"
                     placeholder="Phone (optional)"
                     className="h-12 min-w-0 rounded-xl border border-border bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
+                </div>
+              ) : forOrder ? (
+                <div className="flex h-12 items-center gap-2.5 rounded-xl border border-border bg-muted/40 px-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-base text-amber-600 dark:text-amber-300" aria-hidden>⚡</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-semibold text-foreground" data-no-translate>{order?.order.shopkeeperName ?? (orderError ? '—' : 'Loading the order…')}</span>
+                    <span className="block truncate text-xs text-muted-foreground">
+                      {order ? <><span className="font-mono" data-no-translate>{order.order.orderNumber}</span>{` · ${orderedPairs} pairs ordered`}</> : ''}
+                    </span>
+                  </span>
+                </div>
+              ) : isEdit && !editInfo ? (
+                <div className="flex h-12 items-center rounded-xl border border-border bg-muted/40 px-3 text-sm text-muted-foreground">
+                  {editError ? '—' : 'Loading the bill…'}
                 </div>
               ) : !selectedVendor ? (
                 <SearchCombobox<BillingVendor>
@@ -981,22 +1418,69 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
               <div className="min-w-0 basis-full"><CreditNote compact info={credit} allow={allowHeld} onAllow={setAllowHeld} /></div>
             )}
 
-            {directBill && (
+            {/* The party's open order: bill on it, so it is not picked and billed again (owner, 4 Dec 2026). */}
+            {partyId && !walkIn && partyOrders.length > 0 && (
+              <div role="status" className="min-w-0 basis-full space-y-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-100">
+                <p className="font-semibold">{partyOrders.length === 1 ? 'This party has an open order' : `This party has ${partyOrders.length} open orders`}</p>
+                {partyOrders.map(o => {
+                  const on = matchOrderId === o.id
+                  return (
+                    <div key={o.id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="min-w-0 flex-1 text-xs">
+                        <b className="font-mono">{o.orderNumber}</b>
+                        {` · ${new Date(o.orderedAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} · ${o.pairs} pairs`}
+                        {o.salesmanName ? ` · ${o.salesmanName}` : ''}
+                      </span>
+                      {o.boxesElsewhere > 0 ? (
+                        <span className="text-xs">Being billed on another screen ({o.boxesElsewhere} box(es))</span>
+                      ) : onOpenOrder ? (
+                        <button type="button" onClick={() => void openOnOrder(o)} disabled={openingOrderId != null || pendingScans > 0}
+                          className="h-9 shrink-0 rounded-lg border border-amber-500 bg-background px-3 text-xs font-semibold hover:bg-amber-100 disabled:opacity-60 dark:hover:bg-amber-900/40">
+                          {openingOrderId === o.id ? `Opening ${o.orderNumber}…` : `Bill on ${o.orderNumber}`}
+                        </button>
+                      ) : (
+                        <button type="button" aria-pressed={on} onClick={() => setMatchOrderId(on ? null : o.id)}
+                          className={`h-9 shrink-0 rounded-lg border px-3 text-xs font-semibold ${on ? 'border-emerald-600 bg-emerald-600 text-white' : 'border-amber-500 bg-background hover:bg-amber-100 dark:hover:bg-amber-900/40'}`}>
+                          {on ? `✓ Billing on ${o.orderNumber}` : `Bill on ${o.orderNumber}`}
+                        </button>
+                      )}
+                    </div>
+                  )
+                })}
+                <p className="text-xs opacity-80">
+                  {onOpenOrder
+                    ? 'Bill on the order if these goods are for it — the order\'s billing screen opens and boxes scanned here go with it. Otherwise the order stays open and may be picked again.'
+                    : matchOrderId != null
+                    ? 'This bill closes the order: it gets the order\'s number, and pairs that did not come stay marked on it.'
+                    : 'Bill on the order if these goods are for it — otherwise the order stays open and may be picked again.'}
+                </p>
+              </div>
+            )}
+
+            {/* ⚡ Order too (owner, 10 Dec 2026): a Cash order opens as walk-in; the biller can switch either way. */}
+            {directBill && (!forOrder || !!order) && (
               <button type="button" aria-pressed={walkIn} onClick={() => toggleWalkIn(!walkIn)}
-                title="Walk-in customer: name only, without GST, pays now"
+                title={forOrder ? 'Cash walk-in bill: paid now, not on the party ledger' : 'Walk-in customer: name only, without GST, pays now'}
                 className={`h-12 shrink-0 rounded-xl border px-3 text-sm font-semibold ${walkIn ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-200' : 'border-border hover:bg-muted'}`}>
                 {walkIn ? '✓ Walk-in' : 'Walk-in'}
               </button>
             )}
 
             {directBill && (
-              <div className="min-w-0 flex-[0_1_200px]">
+              <div className="flex min-w-0 flex-[0_1_250px] gap-1.5">
                 <label htmlFor="picked-by" className="sr-only">Picked by</label>
-                <select id="picked-by" value={pickedBy} onChange={e => { setPickedBy(e.target.value); focusScan() }} required
-                  className={`h-12 w-full rounded-xl border bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring ${pickedBy ? 'border-border' : 'border-amber-400 text-muted-foreground'}`}>
+                <select id="picked-by" value={pickedBy} onChange={e => { const v = e.target.value; setPickedBy(v); setHelpers(hs => hs.filter(h => h.pickerId !== v)); focusScan() }} required
+                  className={`h-12 min-w-0 flex-1 rounded-xl border bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring ${pickedBy ? 'border-border' : 'border-amber-400 text-muted-foreground'}`}>
                   <option value="">Picked by — choose</option>
-                  {pickers.map(p => <option key={p.id} value={p.id}>{`Picked by ${p.name ?? p.id}`}</option>)}
+                  {pickers.map(p => <option key={p.id} value={p.id}>{p.name ?? p.id}</option>)}
                 </select>
+                {pickedBy && helpers.length < 5 && (
+                  <button type="button" onClick={() => setHelpers(hs => [...hs, { pickerId: '', pairs: '' }])}
+                    title="Another picker helped: add him with the pairs he picked"
+                    className="h-12 shrink-0 rounded-xl border border-dashed border-border px-2.5 text-xs font-semibold hover:bg-muted">
+                    + Helper
+                  </button>
+                )}
               </div>
             )}
 
@@ -1045,6 +1529,42 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
             </div>
           </div>
 
+          {directBill && helpers.length > 0 && (() => {
+            const billPairs = billLines.reduce((t, l) => t + l.qty, 0)
+            const mainLeft = billPairs - helperPairs
+            const mainName = pickers.find(p => p.id === pickedBy)?.name ?? 'Main picker'
+            return (
+              <div className="mt-2 rounded-xl border border-sky-300 bg-sky-50 px-3 py-2 dark:border-sky-800 dark:bg-sky-950/40">
+                <p className="text-xs font-semibold text-sky-900 dark:text-sky-200">More than one picker: type the pairs each helper wrote on his boxes</p>
+                <div className="mt-1.5 flex flex-col gap-1.5">
+                  {helpers.map((h, i) => (
+                    <div key={i} className="flex flex-wrap items-center gap-1.5">
+                      <label htmlFor={`helper-${i}`} className="sr-only">Helper {i + 1}</label>
+                      <select id={`helper-${i}`} value={h.pickerId}
+                        onChange={e => { const v = e.target.value; setHelpers(hs => hs.map((x, j) => j === i ? { ...x, pickerId: v } : x)) }}
+                        className={`h-10 min-w-0 flex-[1_1_160px] rounded-lg border bg-background px-2 text-sm ${h.pickerId ? 'border-border' : 'border-amber-400 text-muted-foreground'}`}>
+                        <option value="">Helper — choose</option>
+                        {pickers.filter(p => p.id !== pickedBy && (p.id === h.pickerId || !helpers.some(x => x.pickerId === p.id))).map(p => <option key={p.id} value={p.id}>{p.name ?? p.id}</option>)}
+                      </select>
+                      <label htmlFor={`helper-pairs-${i}`} className="sr-only">Pairs picked by helper {i + 1}</label>
+                      <input id={`helper-pairs-${i}`} type="number" inputMode="numeric" min={1} step={1} placeholder="Pairs" value={h.pairs}
+                        onChange={e => { const v = e.target.value; setHelpers(hs => hs.map((x, j) => j === i ? { ...x, pairs: v } : x)) }}
+                        className={`h-10 w-24 rounded-lg border bg-background px-2 text-right text-sm tabular-nums ${Number(h.pairs) > 0 ? 'border-border' : 'border-amber-400'}`} />
+                      <span className="text-xs text-muted-foreground">pairs</span>
+                      <button type="button" onClick={() => setHelpers(hs => hs.filter((_, j) => j !== i))} aria-label={`Take helper ${i + 1} off`}
+                        className="h-10 w-10 rounded-lg border border-border text-sm hover:bg-muted">×</button>
+                    </div>
+                  ))}
+                </div>
+                <p className={`mt-1.5 text-xs font-semibold ${mainLeft > 0 ? 'text-sky-900 dark:text-sky-200' : 'text-red-700 dark:text-red-400'}`}>
+                  {mainLeft > 0
+                    ? `${mainName} gets the rest: ${mainLeft} of ${billPairs} pairs`
+                    : `Helpers have ${helperPairs} pairs but the bill has ${billPairs}. ${mainName} must keep some.`}
+                </p>
+              </div>
+            )
+          })()}
+
           {lastResult && (
             <div className={`mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border px-3 py-2 ${TONE[lastResult.tone]}`} role="status" aria-live="polite">
               <p className="min-w-0 flex-1 text-sm font-semibold">{lastResult.text}</p>
@@ -1061,19 +1581,57 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
           </div>
         </section>
 
+        {isEdit && editError && (
+          <p role="alert" className="rounded-xl border border-red-300 bg-red-50 px-3 py-2.5 text-sm font-medium text-red-900 dark:border-red-800 dark:bg-red-950/30 dark:text-red-200">{editError}</p>
+        )}
+        {isEdit && editInfo && removedOnBill.length > 0 && (
+          <p className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+            {`${removedOnBill.length} box(es) taken off this bill — they go back to stock when you save. Scan one again to put it back.`}
+          </p>
+        )}
+
+        {forOrder && orderError && (
+          <p role="alert" className="rounded-xl border border-red-300 bg-red-50 px-3 py-2.5 text-sm font-medium text-red-900 dark:border-red-800 dark:bg-red-950/30 dark:text-red-200">{orderError}</p>
+        )}
+
+        {/* ⚡ Order: what was ordered against what is scanned (owner, 27 Nov 2026). */}
+        {order && receipt && (
+          <details open className="group rounded-2xl border border-border bg-card">
+            <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
+              <h2 className="text-base font-bold">Ordered vs scanned</h2>
+              <span className="text-sm tabular-nums text-muted-foreground">{`${receivedPairs} of ${orderedPairs} pairs`}</span>
+              {extraBoxes > 0 && <span className="text-xs font-semibold text-amber-700 dark:text-amber-400">{`+${extraBoxes} not on the order`}</span>}
+              <span className="flex-1" />
+              <span className="text-xs text-muted-foreground group-open:hidden">Show</span>
+              <span className="hidden text-xs text-muted-foreground group-open:inline">Hide</span>
+              <span className="basis-full">
+                <span className="block h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden>
+                  <span className={`block h-full rounded-full ${receivedPairs >= orderedPairs ? 'bg-emerald-500' : 'bg-primary'}`}
+                    style={{ width: `${orderedPairs ? Math.min(100, Math.round((receivedPairs / orderedPairs) * 100)) : 0}%` }} />
+                </span>
+              </span>
+            </summary>
+            {check && <OrderCheckPanel check={check} notes={order.order.articleNotes} lastKey={lastCheckKey} />}
+          </details>
+        )}
+
         <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_320px] lg:items-start">
           {/* ════════ The bill ════════ */}
           <section aria-labelledby="bill-heading" className="min-w-0 rounded-2xl border border-border bg-card">
             <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-              <h2 id="bill-heading" className="text-base font-bold">Bill</h2>
+              <h2 id="bill-heading" className="text-base font-bold">{isEdit && editInfo ? <>Bill <span className="font-mono" data-no-translate>{editInfo.billNo}</span></> : 'Bill'}</h2>
               <span className="text-xs text-muted-foreground">{`${billLines.length} line(s) · ${totalQty} box(es)`}</span>
               <span className="flex-1" />
-              {directBill && draftId != null && (
+              {isEdit ? (
+                <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                  {pendingScans > 0 ? 'Editing · saving scans…' : 'Editing · not saved yet'}
+                </span>
+              ) : directBill && draftId != null && (
                 <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${pendingScans > 0 ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'}`}>
                   {pendingScans > 0 ? `Draft #${draftId} · saving…` : `Draft #${draftId} · saved`}
                 </span>
               )}
-              {directBill && (
+              {directBill && !forOrder && !isEdit && (
                 <button type="button" onClick={() => setDraftsOpen(true)} className="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1 text-xs font-semibold hover:bg-muted">
                   Drafts{otherDrafts.length > 0 && <span className="rounded-full bg-primary/15 px-1.5 text-[10px] font-bold text-primary">{otherDrafts.length}</span>}
                 </button>
@@ -1093,6 +1651,7 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
                       <th className="w-8 px-3 py-2 text-left font-medium">#</th>
                       <th className="px-2 py-2 text-left font-medium">Article</th>
                       <th className="px-2 py-2 text-right font-medium">MRP</th>
+                      <th className="px-2 py-2 text-center font-medium">Disc %</th>
                       <th className="px-2 py-2 text-center font-medium">Boxes</th>
                       <th className="px-2 py-2 text-right font-medium">Rate</th>
                       <th className="whitespace-nowrap px-2 py-2 text-right font-medium">Amount</th>
@@ -1101,7 +1660,10 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
                   </thead>
                   <tbody>
                     {recentLines.map((line, n) => {
-                      const rate = ratePaise(line.mrp, LINE_DISC_PCT) / 100
+                      const own = ownDisc[lineDiscKey(line.artNumber, line.mrp)]
+                      const fromNote = noteDisc(line)
+                      const changed = rowDisc(line) !== LINE_DISC_PCT
+                      const rate = ratePaise(line.mrp, rowDisc(line)) / 100
                       const isLast = lastAdded?.key === line.key
                       return (
                         <tr key={line.key} className={`border-b border-border/50 ${isLast ? 'bg-primary/10' : ''}`}>
@@ -1109,10 +1671,21 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
                           <td className="px-2 py-2.5 align-top">
                             <span className="whitespace-nowrap text-sm font-bold text-foreground" data-no-translate>{line.artNumber}</span>
                             {isLast && <span className="ml-2 rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">just scanned</span>}
+                            {order && !articleOnOrder(order.items, line.artNumber) && <span className="block whitespace-nowrap text-[11px] font-semibold text-red-700 dark:text-red-400">Not on the order</span>}
                             {line.notInStock > 0 && <span className="block whitespace-nowrap text-[11px] text-amber-700 dark:text-amber-400" title="Not scanned into stock: goes out as Unscanned dispatch">{`${line.notInStock} not in stock`}</span>}
-                            {line.qty > line.boxCodes.length && <span className="block text-[11px] text-muted-foreground">{`${line.qty - line.boxCodes.length} added by hand`}</span>}
+                            {line.hand.length > 0 && <span className="block text-[11px] text-muted-foreground" data-no-translate>{handLabel(line.hand)}</span>}
                           </td>
                           <td className="whitespace-nowrap px-2 py-2.5 text-right text-muted-foreground tabular-nums">{line.mrp.toFixed(2)}</td>
+                          <td className="px-2 py-2.5 text-center">
+                            <input type="number" inputMode="decimal" min="0" max="100" step="0.5"
+                              value={own === undefined ? baseDisc(line) : own}
+                              onChange={e => setRowDisc(line, e.target.value)}
+                              onBlur={() => settleRowDisc(line)}
+                              onFocus={e => e.target.select()}
+                              aria-label={`Discount % for ${line.artNumber} at MRP ${line.mrp.toFixed(2)}`}
+                              title={fromNote != null && own === undefined ? `Order note: Disc ${formatPct(fromNote)}` : changed ? 'This row has its own discount' : 'Same as the Disc % for all rows'}
+                              className={`h-7 w-14 rounded-lg border px-1 text-center text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-ring ${changed ? 'border-primary bg-primary/10 font-semibold text-primary' : 'border-input bg-background text-foreground'}`} />
+                          </td>
                           <td className="px-2 py-2.5">
                             <div className="flex items-center justify-center gap-1.5">
                               <button type="button" onClick={() => decrementLine(line.key)} disabled={pendingScans > 0} aria-label={`One box less of ${line.artNumber}`}
@@ -1138,7 +1711,7 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
           <aside aria-label="Totals" className="rounded-2xl border border-border bg-card p-4 lg:sticky lg:top-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h2 className="text-base font-bold">Total</h2>
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <label className="flex items-center gap-1.5 text-xs text-muted-foreground" title="Discount on every row. A row can have its own % in the bill.">
                 Disc %
                 <input type="number" min="0" max="100" step="0.5" value={lineDiscPct}
                   onChange={e => setLineDiscPct(e.target.value === '' ? '' : Math.min(100, Math.max(0, parseFloat(e.target.value) || 0)))}
@@ -1148,7 +1721,9 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
             </div>
             {directBill && (walkIn ? (
               <div className="mb-3 space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/30">
-                <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">Walk-in · without GST · paid now</p>
+                <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                  {forOrder ? `Cash walk-in for ${order?.order.orderNumber ?? 'the order'} · without GST · paid now · not on the party ledger` : 'Walk-in · without GST · paid now'}
+                </p>
                 <div className="flex items-center gap-2">
                   <div role="radiogroup" aria-label="Paid by" className="flex flex-1 gap-1">
                     {(['cash', 'upi'] as const).map(m => (
@@ -1164,6 +1739,15 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
                       className={`h-8 w-14 rounded-lg border bg-background px-1 text-center text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring ${walkDiscOk ? 'border-input' : 'border-red-500'}`} />
                   </label>
                 </div>
+                <label className="flex items-center justify-between gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200"
+                  title="The round amount the customer paid. The bill total becomes this amount; the difference shows as Round off.">
+                  Amount received ₹
+                  <input type="number" inputMode="numeric" min="1" step="1" placeholder={String(Math.floor((workedTotals.netPaise + 50) / 100))}
+                    value={walkRecv} onChange={e => setWalkRecv(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                    aria-label="Amount received"
+                    className={`h-9 w-28 rounded-lg border bg-background px-2 text-right text-base font-bold tabular-nums text-foreground focus:outline-none focus:ring-2 focus:ring-ring ${walkRecvWhy ? 'border-red-500' : 'border-input'}`} />
+                </label>
+                {walkRecvWhy && <p className="text-xs text-red-600 dark:text-red-400">{walkRecvWhy}</p>}
               </div>
             ) : (
               <div className="mb-3">
@@ -1185,32 +1769,64 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
               <span className="text-sm font-bold">Net payable</span>
               <span className="font-display text-2xl font-bold tabular-nums">{formatRs(amounts.grandTotalPaise)}</span>
             </div>
+            <label className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-border px-3 py-2" title="Printed big on the bill for the tempo driver">
+              <span className="text-sm font-semibold">Total bundles <span className="font-normal text-muted-foreground">(optional)</span></span>
+              <input type="number" inputMode="numeric" min="1" max={MAX_BUNDLES} step="1" placeholder="—" value={bundles}
+                onChange={e => setBundles(e.target.value.replace(/\D/g, '').slice(0, 3))}
+                aria-label="Total bundles"
+                className="h-10 w-20 rounded-lg border border-input bg-background px-2 text-center text-lg font-bold tabular-nums focus:outline-none focus:ring-2 focus:ring-ring" />
+            </label>
+            <label className="mt-2 flex items-center justify-between gap-3 rounded-xl border border-border px-3 py-2" title="Printed with the bundles as 7B/2K">
+              <span className="text-sm font-semibold">Total cartons <span className="font-normal text-muted-foreground">(optional)</span></span>
+              <input type="number" inputMode="numeric" min="1" max={MAX_CARTONS} step="1" placeholder="—" value={cartons}
+                onChange={e => setCartons(e.target.value.replace(/\D/g, '').slice(0, 3))}
+                aria-label="Total cartons"
+                className="h-10 w-20 rounded-lg border border-input bg-background px-2 text-center text-lg font-bold tabular-nums focus:outline-none focus:ring-2 focus:ring-ring" />
+            </label>
+            {(() => {
+              // Carton pack on the order (owner, 7 Dec 2026): no cartons typed = packed in bundles only.
+              const warn = billingNotes ? cartonWarning(billingNotes.notes, cartonsNum) : null
+              return warn && <p role="status" className="mt-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">⚠ {warn}</p>
+            })()}
             <div className="mt-3 hidden lg:block">
               {generateHint && <p className="mb-2 text-xs text-amber-700 dark:text-amber-400">{generateHint}</p>}
               <button type="button" onClick={() => { void handlePrint().then(focusScan) }} disabled={!canGenerate}
                 className="h-12 w-full rounded-xl bg-primary px-4 text-sm font-bold text-primary-foreground hover:bg-primary/90 disabled:opacity-50">
-                {isSaving ? 'Generating…' : onBillGenerated ? 'Generate bill → Receipts' : 'Generate & print bill'}
+                {isEdit ? (isSaving ? 'Saving…' : 'Save changes to the bill') : isSaving ? 'Generating…' : forOrder ? 'Bill this order' : onBillGenerated ? 'Generate bill → Receipts' : 'Generate & print bill'}
               </button>
+              {directBill && !forOrder && !isEdit && (
+                <button type="button" onClick={() => { void saveDraftAndNew() }} disabled={!canSaveDraft}
+                  className="mt-2 h-10 w-full rounded-xl border border-border px-4 text-sm font-semibold hover:bg-muted disabled:opacity-50">
+                  {savingDraft ? 'Saving draft…' : 'Save as draft & new bill'}
+                </button>
+              )}
             </div>
             {billLines.length > 0 && (
               <button type="button" onClick={() => setDeleteTarget('__all__')} className="mt-2 w-full rounded-lg px-3 py-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-destructive">
-                {directBill ? 'Clear the bill (discard draft)' : 'Clear all'}
+                {isEdit ? 'Discard changes (the bill stays as it was)' : directBill ? 'Clear the bill (discard draft)' : 'Clear all'}
               </button>
             )}
           </aside>
         </div>
 
         {/* Phones: totals and Generate stay at the bottom, just above the app's bottom menu bar (4rem). */}
-        <div className="fixed inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-30 border-t border-border bg-background/95 px-3 py-2 backdrop-blur md:bottom-0 lg:hidden">
+        {/* ⚡ Order: the screen covers the app (and its menu bar), so the bar sits at the very bottom. */}
+        <div className={`fixed inset-x-0 z-30 border-t border-border bg-background/95 px-3 py-2 backdrop-blur md:bottom-0 lg:hidden ${forOrder || isEdit ? 'bottom-0 pb-[max(0.5rem,env(safe-area-inset-bottom))]' : 'bottom-[calc(4rem+env(safe-area-inset-bottom))]'}`}>
           <div className="mx-auto flex max-w-3xl items-center gap-3">
             <div className="min-w-0 flex-1">
               <p className="text-[11px] text-muted-foreground">{`Net payable · ${totalQty} box(es)`}</p>
               <p className="font-display text-lg font-bold tabular-nums text-foreground">{formatRs(amounts.grandTotalPaise)}</p>
               {generateHint && <p className="truncate text-[11px] text-amber-700 dark:text-amber-400">{generateHint}</p>}
             </div>
+            {directBill && !forOrder && !isEdit && (
+              <button type="button" onClick={() => { void saveDraftAndNew() }} disabled={!canSaveDraft}
+                className="h-12 w-24 shrink-0 rounded-xl border border-border px-2 text-xs font-semibold leading-tight disabled:opacity-50">
+                {savingDraft ? 'Saving…' : 'Save draft & new'}
+              </button>
+            )}
             <button type="button" onClick={() => { void handlePrint() }} disabled={!canGenerate}
               className="h-12 shrink-0 rounded-xl bg-primary px-5 text-sm font-bold text-primary-foreground disabled:opacity-50">
-              {isSaving ? 'Generating…' : 'Generate bill'}
+              {isEdit ? (isSaving ? 'Saving…' : 'Save changes') : isSaving ? 'Generating…' : forOrder ? 'Bill this order' : 'Generate bill'}
             </button>
           </div>
         </div>
@@ -1244,6 +1860,14 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
                   <input type="number" min="1" value={manualQty} onChange={e => setManualQty(e.target.value === '' ? '' : parseInt(e.target.value) || 1)}
                     className="mt-1 h-11 w-full rounded-xl border border-input bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
                 </label>
+                <label className="text-sm font-medium">Size <span className="font-normal text-muted-foreground">(optional)</span>
+                  <input type="text" value={manualSize} onChange={e => setManualSize(e.target.value)} maxLength={20} autoComplete="off" placeholder="e.g. 7"
+                    className="mt-1 h-11 w-full rounded-xl border border-input bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
+                </label>
+                <label className="text-sm font-medium">Colour <span className="font-normal text-muted-foreground">(optional)</span>
+                  <input type="text" value={manualColour} onChange={e => setManualColour(e.target.value)} maxLength={40} autoComplete="off" placeholder="e.g. BLACK"
+                    className="mt-1 h-11 w-full rounded-xl border border-input bg-background px-3 text-sm uppercase focus:outline-none focus:ring-2 focus:ring-ring" />
+                </label>
               </div>
               <button type="submit" className="h-12 w-full rounded-xl bg-primary text-sm font-bold text-primary-foreground hover:bg-primary/90">Add to bill</button>
             </form>
@@ -1259,7 +1883,7 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
                 <p className="text-sm font-semibold"><span data-no-translate>{selectedVendor?.name || 'No retailer yet'}</span> <span className="text-muted-foreground">· #{draftId}</span></p>
                 <p className="text-xs text-muted-foreground">{`Open now · ${billLines.length} line(s) · ${totalQty} box(es)`}</p>
                 {billLines.length > 0 && (
-                  <button type="button" onClick={() => { resetLocal(); closeDrafts() }} disabled={pendingScans > 0}
+                  <button type="button" onClick={() => { setDraftsOpen(false); void saveDraftAndNew() }} disabled={!canSaveDraft}
                     className="mt-2 rounded-lg border border-border px-2.5 py-1 text-xs font-semibold hover:bg-muted disabled:opacity-50">
                     Start a new bill (keep this as draft)
                   </button>
@@ -1305,15 +1929,16 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">
             <DialogKeys onClose={() => { setDeleteTarget(null); focusScan() }} />
             <div className="w-full max-w-sm space-y-4 rounded-xl border border-border bg-background p-6 shadow-xl">
-              <h3 className="text-base font-semibold">{deleteTarget === '__all__' ? 'Clear all items?' : 'Remove this line?'}</h3>
+              <h3 className="text-base font-semibold">{deleteTarget === '__all__' ? (isEdit ? 'Discard your changes?' : 'Clear all items?') : 'Remove this line?'}</h3>
               <p className="text-sm text-muted-foreground">
                 {deleteTarget === '__all__'
-                  ? directBill ? 'The draft is discarded and its boxes are freed. Nothing is billed.' : 'All scanned items will be removed from the bill.'
+                  ? isEdit ? 'The bill stays exactly as it was. Boxes scanned in this edit are freed.'
+                    : directBill ? 'The draft is discarded and its boxes are freed. Nothing is billed.' : 'All scanned items will be removed from the bill.'
                   : 'All boxes of this line are removed from the bill.'}
               </p>
               <div className="flex gap-2 pt-1">
                 <Button data-primary data-destructive variant="destructive" className="flex-1" onClick={() => { void (deleteTarget === '__all__' ? clearBill() : removeLine(deleteTarget)).then(focusScan) }}>
-                  {deleteTarget === '__all__' ? 'Clear all' : 'Remove'}
+                  {deleteTarget === '__all__' ? (isEdit ? 'Discard changes' : 'Clear all') : 'Remove'}
                 </Button>
                 <Button data-autofocus variant="outline" className="flex-1" onClick={() => { setDeleteTarget(null); focusScan() }}>Cancel</Button>
               </div>

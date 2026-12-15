@@ -8,12 +8,11 @@ import { useEffect, useMemo, useRef, useState, useTransition } from 'react'
 import { getBillTemplate, saveBillTemplate } from '@/app/actions/bill-template'
 import { buildInvoiceHtml, type PageSize } from '@/lib/bill-html'
 import { DEFAULT_BILL_TEMPLATE, checkBillTemplate, type BillTemplate } from '@/lib/bill-template'
-import { BillEmailSettings } from '@/components/master/bill-email-settings'
 import { askConfirm } from '@/components/confirm-dialog'
 
 const SAMPLE = {
-  vendor: { name: 'Sample Footwear', phone: '98250 00000', area: 'Udhna', address: 'Main Road, Surat' },
-  order: { orderNumber: 'DB-0001', billedAt: new Date() },
+  vendor: { name: 'Sample Footwear', phone: '98250 00000', area: 'Udhna', address: 'Main Road, Surat', gstin: '24AAAAA0000A1Z5' },
+  order: { orderNumber: 'DB-0001', billedAt: new Date(), bundles: 3 },
   lines: [
     { artNumber: 'SS-101', mrp: 649, qty: 4 }, { artNumber: 'SS-101', mrp: 699, qty: 2 },
     { artNumber: 'FL-48', mrp: 299, qty: 6 }, { artNumber: 'PXL-05', mrp: 399, qty: 3 },
@@ -62,7 +61,7 @@ export function BillTemplateTab() {
       <input value={String(t[k] ?? '')} onChange={(e) => set(k, e.target.value as never)} placeholder={ph} className={`${inputCls} mt-1 text-foreground`} />
     </label>
   )
-  const check = (k: 'showQr' | 'showBank' | 'showHindiName', label: string) => (
+  const check = (k: 'showQr' | 'showBank' | 'showHindiName' | 'showReceivingCopy', label: string) => (
     <label className="flex items-center gap-2 text-sm">
       <input type="checkbox" checked={t[k]} onChange={(e) => set(k, e.target.checked)} className="h-4 w-4 accent-foreground" />
       {label}
@@ -84,6 +83,8 @@ export function BillTemplateTab() {
           <h3 className="text-sm font-semibold">Shop</h3>
           {text('tagline', 'Line above the shop name', '!! JAY SHREE SWAMINARAYAN !!')}
           {text('shopName', 'Shop name')}
+          {text('saiShopName', 'Name on Sai bills (bills without GST for parties; printed without GSTIN)', 'SAI')}
+          {text('walkInShopName', 'Name on cash walk-in bills (printed without GSTIN)', 'SHREEJI UDHNA')}
           {text('address', 'Address')}
           <div className="grid grid-cols-2 gap-3">{text('gstin', 'GSTIN')}{text('phone', 'Phone')}</div>
           {text('email', 'Email (optional)')}
@@ -128,6 +129,7 @@ export function BillTemplateTab() {
           {text('footer', 'Last line', 'Thank you for your business')}
           {text('untaxedHeading', 'Heading on bills without GST (instead of TAX INVOICE)', 'BILL')}
           {check('showHindiName', 'Print the retailer name in Hindi too')}
+          {check('showReceivingCopy', 'Print a receiving copy (tear-off slip the retailer signs; the driver keeps it)')}
           <label className="flex items-center gap-2 text-sm">
             Default paper
             <select value={t.defaultPageSize} onChange={(e) => set('defaultPageSize', e.target.value as PageSize)} className="rounded-lg border border-border bg-background px-2 py-1 text-sm">
@@ -147,8 +149,9 @@ export function BillTemplateTab() {
         </div>
         <BillNumberSettings series="sale_bill" />
         <BillNumberSettings series="sale_bill_untaxed" />
+        <BillNumberSettings series="sale_bill_walkin" />
         <BillNumberSettings series="credit_note" />
-        <BillEmailSettings />
+        <p className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">The Gmail that emails bills is now in <a href="/master#settings" className="font-semibold underline">Master → Settings</a>.</p>
       </div>
 
       <div className="space-y-2 lg:sticky lg:top-4">

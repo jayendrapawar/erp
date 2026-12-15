@@ -12,18 +12,16 @@ import { requirePermission, requireUser } from '@/lib/authz'
 import { hasPermission } from '@/lib/permissions'
 import { creditStatus, type CreditStatus } from '@/lib/payments/credit'
 import {
-  bouncePayment, depositCheque, loadPartyForPayment, recordPayment, returnCheque, reversePayment,
+  bouncePayment, loadPartyForPayment, recordPayment, returnCheque, reversePayment,
   type PartyForPayment, type RecordedPayment,
 } from '@/lib/payments/payments'
 import { applyOpenings, parseOpeningSheet, planOpenings, reverseOpening, type OpeningPlan, type OpeningRow } from '@/lib/payments/opening'
 import { csvToCells, xlsxToCells } from '@/lib/catalog/article-upload'
 import {
-  cancelCreditNote, checkReturnBox, createCreditNote, creditNoteForPrint, listPartyBills,
-  type CreditNotePrint, type PartyBill, type ReturnBox, type SavedCreditNote,
+  cancelCreditNote, createCreditNote, createReturnNotes, creditNoteForPrint, findReturnBox, listPartyBills,
+  type CreditNotePrint, type FoundReturnBox, type PartyBill, type SavedCreditNote, type SavedReturn,
 } from '@/lib/payments/credit-notes'
-import {
-  cashSlipNumbering, listBanks, saveBank, saveCashSlipNumbering, type BankAccount, type SlipNumbering,
-} from '@/lib/payments/slips'
+import { listBanks, saveBank, type BankAccount } from '@/lib/payments/banks'
 import { createHash } from 'node:crypto'
 import {
   columnsProblem, findHeaderRow, guessColumns, likelyHeaderRow, parseStatement, type Cells, type StatementColumns,
@@ -45,16 +43,14 @@ export async function getPartyForPayment(retailerId: string): Promise<PartyForPa
   return loadPartyForPayment(db, String(retailerId ?? ''))
 }
 
+/** Cash paid at the office (owner, 6 Dec 2026: UPI, transfers and cheques come from the bank statement). */
 export async function recordPaymentAction(input: unknown): Promise<RecordedPayment> {
   const u = await requirePermission('payments.record')
-  return db.transaction((tx) => recordPayment(tx, actorOf(u), input))
+  const r = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
+  return db.transaction((tx) => recordPayment(tx, actorOf(u), { ...r, mode: 'cash', into: { kind: 'cash' } }))
 }
 
-export async function depositChequeAction(paymentId: number, depositDate: string, allocations?: unknown, discounts?: unknown) {
-  const u = await requirePermission('payments.record')
-  return db.transaction((tx) => depositCheque(tx, actorOf(u), idOf(paymentId), depositDate, allocations ?? [], discounts ?? []))
-}
-
+/** An older cheque in hand (before 6 Dec 2026) that never reached the bank. */
 export async function returnChequeAction(paymentId: number, reason: string) {
   const u = await requirePermission('payments.record')
   return db.transaction((tx) => returnCheque(tx, actorOf(u), idOf(paymentId), reason))
@@ -164,15 +160,21 @@ export async function getPartyBills(retailerId: string): Promise<PartyBill[]> {
   return listPartyBills(db, String(retailerId ?? ''))
 }
 
-/** A box scanned for a goods return: on this bill and not returned yet. 1 query. */
-export async function checkReturnBoxAction(saleBillId: number, raw: string): Promise<ReturnBox> {
-  await requirePermission('payments.record')
-  return checkReturnBox(db, idOf(saleBillId), String(raw ?? ''))
-}
-
 export async function createCreditNoteAction(input: unknown): Promise<SavedCreditNote> {
   const u = await requirePermission('payments.record')
   return db.transaction((tx) => createCreditNote(tx, actorOf(u), input))
+}
+
+/** Returns tab: a scanned box and the bill + party it was sold to. 1 query. */
+export async function findReturnBoxAction(raw: string): Promise<FoundReturnBox> {
+  await requirePermission('payments.record')
+  return findReturnBox(db, String(raw ?? ''))
+}
+
+/** Returns tab: one goods-return credit note per bill, all in one transaction. */
+export async function saveReturnAction(input: unknown): Promise<SavedReturn> {
+  const u = await requirePermission('payments.record')
+  return db.transaction((tx) => createReturnNotes(tx, actorOf(u), input))
 }
 
 export async function cancelCreditNoteAction(id: number, reason: string) {
@@ -186,9 +188,9 @@ export async function getCreditNotePrint(id: number): Promise<CreditNotePrint | 
   return creditNoteForPrint(db, idOf(id))
 }
 
-// ── Banks and cash / bank slips (migration 0019) ─────────────────────────────
+// ── Banks (migration 0019) ───────────────────────────────────────────────────
 
-/** The shop's banks: all (Master → Banks) or only active ones (Record payment's "Into"). 1 query. */
+/** The shop's banks: all (Master → Banks) or only active ones. 1 query. */
 export async function getBanks(activeOnly = false): Promise<BankAccount[]> {
   await requirePermission('payments.view')
   return listBanks(db, { activeOnly })
@@ -197,16 +199,6 @@ export async function getBanks(activeOnly = false): Promise<BankAccount[]> {
 export async function saveBankAction(input: unknown): Promise<BankAccount[]> {
   const u = await requirePermission('payments.record')
   return db.transaction((tx) => saveBank(tx, actorOf(u), input))
-}
-
-export async function getCashSlipNumbering(): Promise<SlipNumbering> {
-  await requirePermission('payments.view')
-  return cashSlipNumbering(db)
-}
-
-export async function saveCashSlipNumberingAction(input: unknown): Promise<SlipNumbering> {
-  const u = await requirePermission('payments.record')
-  return db.transaction((tx) => saveCashSlipNumbering(tx, actorOf(u), input))
 }
 
 // ── Bank statement import (migration 0020) ───────────────────────────────────

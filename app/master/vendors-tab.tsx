@@ -9,6 +9,7 @@ import { saveVendor, importVendors } from '@/app/actions/vendors'
 import { getRetailerTerms } from '@/app/actions/payments'
 import { TAX_TYPE_LABEL } from '@/lib/billing/bill-amounts'
 import type { TaxType } from '@/lib/billing/bill-totals'
+import { normalizePartyName } from '@/lib/party-name'
 
 /** Bill type and payment terms as typed (text boxes; empty = the default / none). */
 interface TermsForm { taxType: TaxType; creditDays: string; creditLimit: string; discPct: string; discDays: string }
@@ -17,10 +18,12 @@ import type { Vendor } from '@/app/actions/vendors'
 import { csvToCells, downloadCsv } from '@/lib/csv'
 import { UploadGuide, type UploadColumn } from '@/components/upload-guide'
 import { DialogKeys } from '@/components/dialog-keys'
+import { useShowMore } from '@/components/show-more'
 
 const RETAILER_FILTERS: ColumnFilterDef<Vendor>[] = [
   { key: 'id', label: 'ID', kind: 'text', get: v => v.id },
   { key: 'name', label: 'Party name', kind: 'text', get: v => v.partyName },
+  { key: 'code', label: 'Code', kind: 'text', get: v => v.partyCode },
   { key: 'gst', label: 'GST', kind: 'text', get: v => v.gst },
   { key: 'phone', label: 'Phone', kind: 'text', get: v => v.phone },
   { key: 'location', label: 'Location', kind: 'text', get: v => [v.address, v.area, v.city].filter(Boolean).join(' ') },
@@ -31,6 +34,7 @@ const RETAILER_FILTERS: ColumnFilterDef<Vendor>[] = [
 
 const RETAILER_COLUMNS: UploadColumn[] = [
   { name: 'partyName', required: true, example: 'Shree Footwear', help: 'Retailer / shop name. A name already in the list is skipped.' },
+  { name: 'partyCode', required: false, example: '350014', help: 'Party code in the old billing software.' },
   { name: 'gst', required: false, example: '24ABCDE1234F1Z5', help: 'GST number.' },
   { name: 'phone', required: false, example: '9876543210', help: 'Phone number.' },
   { name: 'address', required: false, example: 'Station Road', help: 'Address (commas are fine: Excel puts the cell in quotes when saving as CSV).' },
@@ -48,7 +52,7 @@ type Day = typeof DAYS[number]
 
 // ── CSV parser ────────────────────────────────────────────────────────────────
 // Expected columns (case-insensitive, order flexible):
-// partyName, gst, phone, address, city, area, day, salesman, status
+// partyName, partyCode, gst, phone, address, city, area, day, salesman, status
 function parseCsv(text: string): Omit<Vendor, 'id' | 'createdAt' | 'updatedAt'>[] {
   const rows = csvToCells(text)
   if (rows.length < 2) return []
@@ -63,6 +67,7 @@ function parseCsv(text: string): Omit<Vendor, 'id' | 'createdAt' | 'updatedAt'>[
     const status = (get('status') || 'active').toLowerCase() === 'inactive' ? 'inactive' : 'active'
     return [{
       partyName,
+      partyCode:  (get('partycode') || get('code')).trim().toUpperCase(),
       gst: get('gst') || get('partyowner') || get('owner') || '',
       phone:      get('phone') || '',
       address:    get('address') || '',
@@ -77,6 +82,7 @@ function parseCsv(text: string): Omit<Vendor, 'id' | 'createdAt' | 'updatedAt'>[
 
 type VendorForm = {
   partyName: string
+  partyCode: string
   gst: string
   phone: string
   email: string
@@ -90,6 +96,7 @@ type VendorForm = {
 
 const EMPTY_FORM: VendorForm = {
   partyName: '',
+  partyCode: '',
   gst: '',
   phone: '',
   email: '',
@@ -189,6 +196,9 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
   }
 
   const filtered = useMemo(() => applyColumnFilters(vendors, RETAILER_FILTERS, filters), [vendors, filters])
+  // 905+ parties were drawn twice (cards + table) on every open: 3.3 MB for the accountant, whose Master
+  // opens on this tab (audit PERF-03). Search and filters still cover all parties; 100 are drawn at a time.
+  const { visible: shown, more } = useShowMore(filtered, 100, filters)
 
   // Bill type and payment terms (payments): loaded when a retailer is opened (1 query).
   const [terms, setTerms] = useState<TermsForm>(EMPTY_TERMS)
@@ -220,8 +230,13 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
   }
 
   function handleSave() {
-    if (!form.partyName.trim()) { setFormError('Party name is required.'); return }
+    const name = normalizePartyName(form.partyName)
+    if (!name) { setFormError('Party name is required.'); return }
     if (!form.phone.trim()) { setFormError('Phone is required.'); return }
+    // Same check the server makes (any case), answered at once from the list already loaded.
+    const nameChanged = !(modalMode === 'edit' && editTarget && normalizePartyName(editTarget.partyName) === name)
+    const same = nameChanged && vendors.find(v => v.id !== editTarget?.id && normalizePartyName(v.partyName) === name)
+    if (same) { setFormError(`A party named ${name} already exists (${same.id}).`); return }
     setFormError('')
     // For add: omit id so the server generates it. For edit: pass the existing id.
     const payload = modalMode === 'edit' && editTarget
@@ -306,7 +321,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
 
       {/* ── Mobile: card list ── */}
       <div className="sm:hidden space-y-3">
-        {filtered.map(v => (
+        {shown.map(v => (
           <div key={v.id} data-list-row className="rounded-2xl border border-border bg-card overflow-hidden">
             {/* Card header */}
             <div className="flex items-start justify-between gap-2 px-4 pt-4 pb-3">
@@ -314,6 +329,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
                 <p className="font-semibold text-base text-foreground truncate">{v.partyName}</p>
                 <div className="flex items-center gap-2 mt-0.5">
                   <span className="text-xs text-muted-foreground font-mono">{v.id}</span>
+                  {v.partyCode && <span className="text-xs text-muted-foreground font-mono">· {v.partyCode}</span>}
                   {v.day && <DayPill day={v.day} />}
                 </div>
               </div>
@@ -371,6 +387,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
             </div>
           </div>
         ))}
+        {more}
       </div>
 
       {/* ── Desktop: table ── */}
@@ -381,6 +398,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
               <tr>
                 <th className="text-left pl-4 pr-2 py-2.5 font-semibold text-[11px] text-muted-foreground uppercase tracking-wide whitespace-nowrap w-[58px]">ID</th>
                 <th className="text-left px-2 py-2.5 font-semibold text-[11px] text-muted-foreground uppercase tracking-wide whitespace-nowrap">Party Name</th>
+                <th className="text-left px-2 py-2.5 font-semibold text-[11px] text-muted-foreground uppercase tracking-wide whitespace-nowrap">Code</th>
                 <th className="text-left px-2 py-2.5 font-semibold text-[11px] text-muted-foreground uppercase tracking-wide whitespace-nowrap">GST</th>
                 <th className="text-left px-2 py-2.5 font-semibold text-[11px] text-muted-foreground uppercase tracking-wide whitespace-nowrap">Phone</th>
                 <th className="text-left px-2 py-2.5 font-semibold text-[11px] text-muted-foreground uppercase tracking-wide whitespace-nowrap">Location</th>
@@ -392,12 +410,13 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
               <FilterRow columns={[...RETAILER_FILTERS, null]} values={filters} onChange={setFilters} />
             </thead>
             <tbody className="divide-y divide-border">
-              {filtered.map(v => (
+              {shown.map(v => (
                 <tr key={v.id} data-list-row className="hover:bg-muted/30 transition-colors">
                   <td className="pl-4 pr-2 py-3 font-mono text-xs text-muted-foreground whitespace-nowrap">{v.id}</td>
                   <td className="px-2 py-3 max-w-[160px]">
                     <p className="font-medium text-foreground truncate text-sm" title={v.partyName}>{v.partyName}</p>
                   </td>
+                  <td className="px-2 py-3 font-mono text-xs text-muted-foreground whitespace-nowrap">{v.partyCode || '—'}</td>
                   <td className="px-2 py-3 max-w-[120px]">
                     <p className="text-sm text-muted-foreground truncate" title={v.gst || ''}>{v.gst || '—'}</p>
                   </td>
@@ -426,6 +445,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
             </tbody>
           </table>
         </div>
+        {more}
       </div>
 
       {/* ── Add / Edit Modal ── */}
@@ -459,7 +479,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
               <div className="grid grid-cols-2 gap-3">
                 <div className="col-span-2">
                   <label className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide block mb-1">Party Name *</label>
-                  <input value={form.partyName} onChange={e => setForm(f => ({ ...f, partyName: e.target.value }))} className={inputCls} placeholder="Party / shop name" />
+                  <input value={form.partyName} onChange={e => setForm(f => ({ ...f, partyName: e.target.value }))} className={`${inputCls} uppercase placeholder:normal-case`} placeholder="Party / shop name" />
                 </div>
                 <div>
                   <label className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide block mb-1">GST</label>
@@ -496,7 +516,11 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
                   <label className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide block mb-1">Salesman</label>
                   <input value={form.salesman} onChange={e => setForm(f => ({ ...f, salesman: e.target.value }))} className={inputCls} placeholder="Salesman name" />
                 </div>
-                <div className="col-span-2">
+                <div>
+                  <label className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide block mb-1">Party code</label>
+                  <input value={form.partyCode} onChange={e => setForm(f => ({ ...f, partyCode: e.target.value }))} className={`${inputCls} uppercase placeholder:normal-case font-mono`} placeholder="Old software code" autoComplete="off" />
+                </div>
+                <div>
                   <label className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide block mb-1">Status</label>
                   <select value={form.status} onChange={e => setForm(f => ({ ...f, status: e.target.value as 'active' | 'inactive' }))} className={inputCls}>
                     <option value="active">Active</option>

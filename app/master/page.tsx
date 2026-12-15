@@ -6,6 +6,7 @@ import { getArticles, getCatalogReviewItems, getMissingArticles } from '@/app/ac
 import { getSets } from '@/app/actions/sets'
 import { getSuppliers } from '@/app/actions/suppliers'
 import { getAssortments } from '@/app/actions/assortments'
+import { getDeliveryPartners } from '@/app/actions/delivery'
 
 export const metadata = {
   title: 'Master - Shayona Inventory',
@@ -19,15 +20,18 @@ export default async function MasterPage() {
   currentUserId = me.id
   isAccountant = !me.roles.includes('admin') && me.roles.includes('accountant')
 
-  const [allUsers, vendors, articles, sets, missingArticles, suppliers, catalogReviewItems, assortments] = await Promise.all([
+  // The two big lists (articles ~1.1 MB, retailers ~0.35 MB of the 1.5 MB) start now but do not hold the page
+  // back: Master shows at once and they stream into the same response (audit PERF-03, 15 Dec 2026).
+  const vendors = getVendors()
+  const articles = getArticles()
+  const [allUsers, sets, missingArticles, suppliers, catalogReviewItems, assortments, deliveryPartners] = await Promise.all([
     getAllUsers(),
-    getVendors(),
-    getArticles(),
     getSets(),
     getMissingArticles(),
     getSuppliers(),
     getCatalogReviewItems(),
     getAssortments(),
+    getDeliveryPartners(),
   ])
 
   return (
@@ -41,6 +45,7 @@ export default async function MasterPage() {
       sets={sets}
       suppliers={suppliers}
       assortments={assortments}
+      deliveryPartners={deliveryPartners}
       isAccountant={isAccountant}
     />
   )

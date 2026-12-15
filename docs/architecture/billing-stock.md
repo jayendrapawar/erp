@@ -40,6 +40,22 @@ moving an order back before "billed" / cancelling it releases its boxes: their m
 reversed (both lines stay in the ledger) and the boxes can be billed again. An order still
 holding boxes cannot be deleted (foreign key), so stock can never silently drift.
 
+## Item-wise discount (owner, 2 Dec 2026; migration 0023)
+
+The Direct Billing screen keeps one **Disc %** for the whole bill (default 30) and every row has its own
+% box that starts at it. A row changed by hand keeps its own %; the others follow the bill's box. A row
+put back to the bill's % follows it again.
+
+- Draft: `direct_bill_drafts."lineDiscounts"` (jsonb) holds only the rows that differ, keyed
+  `ARTICLE|MRP in paise` (`lineDiscKey`). Saved with the retailer / typed lines (same 1 debounced statement).
+- Bill: `bill_lines."lineDiscPct"` is the row's own %; `sale_bills."lineDiscPct"` stays the bill's %.
+  `computeBillTotals` uses `line.disc ?? bill %` per row, so screen, saved amounts, print, PDF and email agree.
+- Edit bill: the admin edit loads each row's % back onto the screen; the scan edit keeps each row's %
+  (a new row gets the bill's).
+- Returns: a returned box is credited at its bill row's % (`credit_note_lines."lineDiscPct"`).
+- Print / PDF / detail card: a Disc column appears only when rows differ; otherwise the bill looks as before.
+- No extra queries on any action.
+
 ## Performance (AGENTS.md)
 
 | Action | Statements | Notes |
@@ -86,6 +102,62 @@ the rest stays advance); no reason asked (written as "Bill edited: +2 / −1 box
 
 Tests: `tests/bill/bill-edit.test.ts`, `tests/db/bill-edit.test.ts`.
 
+## Admin Edit bill on the Direct Billing screen (1 Dec 2026)
+
+Admin's Orders hub → open a billed bill → **Edit bill** opens the Direct Billing screen with the bill on
+it (`BillingScannerPage editOrderId`). Billers keep the scan on / off dialog above. Owner decisions: only
+bills not yet dispatched; everything can change — boxes, pairs added by hand, line discount, bill type,
+bill discount / GST, picker and **the party** (retailer or walk-in). Same bill date; same number unless
+the bill type moves it to another number series.
+
+- The edit is an open `direct_bill_drafts` row tied to the billed order (created after it was billed;
+  no schema change). Boxes scanned in the edit are reserved on it at once; boxes taken off are only
+  marked on the screen; hand pairs, retailer and line discount autosave on the draft. Leaving without
+  saving changes nothing on the bill; opening the bill again carries on the open edit. "Discard
+  changes" discards the draft and frees its boxes. Cancelling or dispatching the bill discards an open
+  edit (`discardOpenOrderDrafts`).
+- Hand pairs on open = bill lines minus the boxes on the bill (`handRemainder`), with the size and
+  colour typed when the bill was made (last billed draft of the order).
+- Save (`lib/billing/admin-edit-bill.ts`, one transaction): the old line names and HSN are kept as
+  templates, hand pairs and every box go back on their lines (`rebuildBillLines`); boxes off → stock back;
+  boxes scanned → onto the bill and out of stock; old frozen bill cancelled + new one frozen (bill date
+  kept). Same party → payments re-attached as above. New party → the old party's money becomes their
+  advance; the new party's advance goes to the bill; credit hold checked for the new party (admin may
+  allow). Audit `bill.edited` (with the changes in the reason).
+
+| Action | Statements |
+|---|---|
+| Open the edit | 2–3 queries |
+| Each scan / box off | 1 / 0 (box off is applied on Save) |
+| Save | 1 transaction, ~22 statements whatever the number of boxes |
+
+Tests: `tests/bill/bill-edit.test.ts`, `tests/db/admin-edit-bill.test.ts`.
+
+## Restore a cancelled bill (2 Dec 2026)
+
+Admin's Orders hub → open a cancelled order that was billed → **Restore bill (same number)**. Admins
+only (the accountant's read-only view hides it; `restoreBill` checks the role). It undoes exactly one
+**Cancel bill**: the cancel writes the same transaction time on `sale_bills."cancelledAt"`, the freed
+boxes' `"releasedAt"`, the allocation reversals' `"createdAt"` and the `bill.cancelled` audit row, so the
+restore finds what that cancel undid. No schema change.
+
+- `lib/billing/cancel-bill.ts` (`cancelOrderBill`, `restoreCancelledBill`), one transaction: the boxes go
+  back on the order (new `bill_scans` rows) and out of stock by the usual rules; a **new** `sale_bills` row
+  copied from the cancelled one (same number, date and amounts — frozen rows never change) and its ledger
+  entry; the money that was set against the bill at the cancel is set against it again (each credit only
+  as far as it is still unused), then the party's other advance as on any new bill; the order goes back
+  to the status it had (billed / dispatched / delivered). Audit `bill.restored`.
+- Refused when a box from the bill is on another bill or draft now (names it), when the number is on
+  another active bill, or when the order has no cancelled frozen bill (cancelled before billing, or
+  billed before 23 Nov 2026). An early-payment discount reversed by the cancel is not given again (the
+  screen says so). No credit-hold check (admins only).
+
+| Action | Statements |
+|---|---|
+| Restore | 1 transaction, ~13 statements whatever the number of boxes |
+
+Tests: `tests/db/restore-bill.test.ts`.
+
 ## Not covered yet
 
 - Returns (a sold box coming back) — no flow yet; deleting the bill is the only way back.
@@ -123,6 +195,15 @@ Every page repeats the shop header, party, bill no. with "Page x of y" and the c
 non-last pages end "Continued on page n". The totals block prints once on the last page; when it does
 not fit under the last lines, the lines stay and the totals go to the next page. The first line on a
 page repeats its article name. Without scripts the browser paginates instead.
+
+Party GSTIN and receiving copy (owner, 4 Dec 2026, as on the old ERP bill). GST bills print the
+party's GSTIN under the party (`retailers.gst`, today's value: read in the same print query, no extra
+round trip; not stored on the bill). Bills without GST print no GSTIN, as for the shop's own. At the
+bottom of the last page, below a dashed "tear here" line, a **receiving copy** strip: bill no, date,
+party, pairs, bundles (a blank when none was given), amount and a box for the retailer's name,
+signature and stamp. The tempo driver tears it off and keeps it as proof of delivery. It is part of the
+totals block, so pagination allows for it. Not on walk-in bills; switch: Master → Bill template
+(`showReceivingCopy`, on by default). The emailed PDF has the GSTIN but no receiving copy.
  The bill number
 printed is the order / bill number (was a time stamp).
 

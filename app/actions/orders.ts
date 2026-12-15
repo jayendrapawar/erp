@@ -1,21 +1,25 @@
 'use server'
 
 import { db } from '@/lib/db'
-import { orders, orderItems, retailers } from '@/lib/db/schema'
+import { orders, orderItems, billLines } from '@/lib/db/schema'
 import type { OrderStatus } from '@/lib/db/schema'
-import { eq, desc, inArray, sql, and, ilike, gte, lte } from 'drizzle-orm'
+import { eq, asc, desc, inArray, sql, and, ilike, gte, lte, getTableColumns } from 'drizzle-orm'
 import { revalidatePath } from 'next/cache'
 import { requireAnyRole } from '@/lib/authz'
 import type { Role } from '@/lib/permissions'
-import type { Tx } from '@/lib/db/types'
 import { releaseOrderScans } from '@/lib/billing/bill-stock'
+import { directBillsForOrder, matchOrderToDirectBill, type DirectBillCandidate } from '@/lib/billing/order-match'
 import { cancelSaleBill, type TaxType } from '@/lib/billing/sale-bill'
-import { SALE_BILL_AMOUNT_COLUMNS, amountsFromRow, type BillAmounts, type SaleBillAmountRow } from '@/lib/billing/bill-amounts'
 import { audit } from '@/lib/audit'
+import { loadBillsForPrint, type PrintableBill } from '@/lib/billing/bill-print-data'
 import { olderOrders, recentOrders, type OrderScope } from '@/lib/orders/order-list'
-import { nextOrderNumber } from '@/lib/orders/order-number'
 import { assertPickerChoice } from '@/lib/orders/pickers'
-import { enforceCredit } from '@/lib/payments/credit'
+import { cleanArticleNotes } from '@/lib/orders/article-notes'
+import { cleanBillAs, isBillAs, type BillAs } from '@/lib/orders/bill-as'
+import { orderLinesWithColour } from '@/lib/billing/order-lines'
+import { HSN_GUESS_CTE, lineHsnSql } from '@/lib/billing/hsn-guess'
+import { assertSavedBy, sendFailure, type SendResult } from '@/lib/outbox-server'
+import { retailerIdFor, saveNewOrder, type CreateOrderInput, type OrderItemInput } from '@/lib/orders/new-order'
 
 // ── Auth helpers ──────────────────────────────────────────────────────────────
 
@@ -25,83 +29,44 @@ async function requireRole(...roles: Role[]) {
   return { ...u, role: u.roles.join(',') }
 }
 
-/** Exact (case-insensitive) retailer match for the typed party name. */
-async function retailerIdFor(tx: Tx, name: string): Promise<string | null> {
-  const [r] = await tx.select({ id: retailers.id }).from(retailers)
-    .where(sql`lower(btrim(${retailers.partyName})) = lower(btrim(${name}))`).limit(1)
-  return r?.id ?? null
-}
-
 // Order numbers ORD-1, ORD-2 …: lib/orders/order-number.ts (owner, 24 Nov 2026).
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-export interface OrderItemInput {
-  artNumber: string
-  colorNumber?: string
-  sizeNumber?: string
-  /** Exact article code (the name can cover several codes with the same sizes). */
-  artCode?: string
-  quantityOrdered: number
-}
-
-export interface CreateOrderInput {
-  shopkeeperName: string
-  notes?: string
-  items: OrderItemInput[]
-  /** Admin only: place the order although the party is on credit hold (lib/payments/credit.ts). */
-  overrideCredit?: boolean
-}
+export type { CreateOrderInput, OrderItemInput }
 
 // ── Salesman actions ──────────────────────────────────────────────────────────
 
 export async function createOrder(input: CreateOrderInput) {
   const u = await requireRole('salesman', 'admin')
+  const order = await saveNewOrder(db, u, input)
+  revalidateOrderLists()
+  return order
+}
 
-  if (!input.items.length) throw new Error('At least one item required')
+/** From the phone's outbox (lib/outbox.ts): answers instead of throwing (lib/outbox-server.ts). */
+export async function sendOrderAction(input: CreateOrderInput & { savedBy?: string }): Promise<SendResult<typeof orders.$inferSelect>> {
+  try {
+    const u = await requireRole('salesman', 'admin')
+    assertSavedBy(u, input)
+    const order = await saveNewOrder(db, u, input)
+    revalidateOrderLists()
+    return { ok: true, value: order }
+  } catch (e) {
+    return sendFailure(e)
+  }
+}
 
-  // Header and lines are written together or not at all.
-  const order = await db.transaction(async (tx) => {
-    const retailerId = await retailerIdFor(tx, input.shopkeeperName)
-    // Credit hold (owner, 22 Nov 2026): unpaid past the party's credit days → no new order unless an admin allows it.
-    const held = retailerId
-      ? await enforceCredit(tx, { retailerId }, { allowed: u.roles.includes('admin'), requested: input.overrideCredit === true })
-      : null
-    const [created] = await tx.insert(orders).values({
-      orderNumber: await nextOrderNumber(tx),
-      shopkeeperName: input.shopkeeperName,
-      retailerId,
-      salesmanId: u.id,
-      notes: input.notes,
-      status: 'pending',
-    }).returning()
-    await tx.insert(orderItems).values(
-      input.items.map((item) => ({
-        orderId: created.id,
-        artNumber: item.artNumber.toUpperCase(),
-        colorNumber: item.colorNumber?.toUpperCase(),
-        sizeNumber: item.sizeNumber?.toUpperCase(),
-        artCode: item.artCode?.trim().toUpperCase() || null,
-        quantityOrdered: item.quantityOrdered,
-      }))
-    )
-    if (held) {
-      await audit(tx, { actor: { id: u.id, name: u.name }, action: 'order.credit_override', entityType: 'order', entityId: created.id,
-        after: { retailerId, overduePaise: held.overduePaise, creditDays: held.creditDays, oldest: held.overdue[0] ?? null } })
-    }
-    return created
-  })
-
+function revalidateOrderLists() {
   revalidatePath('/orders')
   revalidatePath('/orders/admin')
   revalidatePath('/orders/salesman')
-  return order
 }
 
 /** The order as the salesman list shows it (returned by saves, so the screen shows it at once). */
 const LIST_ROW = {
   id: orders.id, orderNumber: orders.orderNumber, shopkeeperName: orders.shopkeeperName, shopkeeperAddress: orders.shopkeeperAddress,
-  status: orders.status, notes: orders.notes, orderedAt: orders.orderedAt, updatedAt: orders.updatedAt,
+  status: orders.status, notes: orders.notes, orderedAt: orders.orderedAt, updatedAt: orders.updatedAt, billAs: orders.billAs,
 }
 
 export async function updateOrder(orderId: number, input: CreateOrderInput) {
@@ -124,6 +89,10 @@ export async function updateOrder(orderId: number, input: CreateOrderInput) {
       notes: input.notes ?? null,
       updatedAt: sql`now()`,
     }
+    // Not sent (an older screen or a phone's outbox from before 0038) → the order keeps its mark.
+    if (input.billAs !== undefined) statusPatch.billAs = cleanBillAs(input.billAs)
+    // Not sent (an older screen) → the order keeps its notes.
+    if (input.articleNotes !== undefined) statusPatch.articleNotes = cleanArticleNotes(input.articleNotes, input.items.map(i => i.artNumber))
     if (order.status === 'packed') {
       // Send back to pending — clear picker assignment so it re-queues
       statusPatch.status = 'pending'
@@ -157,7 +126,32 @@ export async function updateOrder(orderId: number, input: CreateOrderInput) {
   return saved
 }
 
+/**
+ * Change an order's Shayona / Sai / Cash mark (owner, 10 Dec 2026) without editing its lines: admins
+ * and billers, until it is billed (then the bill itself is edited or billed again). 1 statement.
+ * No revalidatePath: the screen shows the new mark at once.
+ */
+export async function setOrderBillAs(orderId: number, billAs: BillAs): Promise<{ orderId: number; billAs: BillAs }> {
+  await requireRole('admin', 'biller')
+  if (!isBillAs(billAs)) throw new Error('Choose Shayona, Sai or Cash.')
+  const [row] = await db.update(orders).set({ billAs, updatedAt: sql`now()` })
+    .where(and(eq(orders.id, Math.floor(Number(orderId))), inArray(orders.status, ['pending', 'assigned', 'packed'])))
+    .returning({ id: orders.id })
+  if (!row) throw new Error('This order is already billed or closed. Change the bill type on the bill instead.')
+  return { orderId: row.id, billAs }
+}
+
 /** Admin and accountant see every salesman's orders; anyone else only their own (owner, 22 Nov 2026). */
+/**
+ * A salesman opens only his own orders (owner, 22 Nov 2026; audit SEC-01, 15 Dec 2026) — unless he also has a
+ * role that works on every order. The condition goes into the same query: no extra query.
+ */
+function ownOrdersOnly(u: { roles: Role[] }): boolean {
+  return u.roles.includes('salesman') && !u.roles.some((r) => r === 'admin' || r === 'accountant' || r === 'biller' || r === 'dispatcher' || r === 'picker')
+}
+const orderVisibleTo = (u: { id: string; roles: Role[] }, id: number) =>
+  ownOrdersOnly(u) ? and(eq(orders.id, id), eq(orders.salesmanId, u.id)) : eq(orders.id, id)
+
 function orderScope(u: { id: string; roles: Role[] }): OrderScope {
   return u.roles.includes('admin') || u.roles.includes('accountant') ? { all: true } : { salesmanId: u.id }
 }
@@ -181,13 +175,55 @@ export async function getOlderSalesmanOrders(beforeId: number | null) {
   return olderOrders(db, orderScope(u), beforeId)
 }
 
-export async function getSalesmanOrderWithItems(orderId: number) {
-  await requireRole('salesman', 'admin', 'picker', 'dispatcher', 'accountant')
-  const [order] = await db.select().from(orders)
-    .where(eq(orders.id, orderId)).limit(1)
+/**
+ * One order with its lines. billedOn: the Direct bill it was billed on instead (matched, migration
+ * 0028). directBills (admins, the order page asks with matches; pending / assigned orders): the party's Direct bills it may have been
+ * billed on (lib/billing/order-match.ts). 2–3 queries, sent together.
+ */
+export async function getSalesmanOrderWithItems(orderId: number, opts: { matches?: boolean } = {}) {
+  const u = await requireRole('salesman', 'admin', 'picker', 'dispatcher', 'accountant')
+  const id = Math.floor(Number(orderId))
+  const [[order], items, directBills] = await Promise.all([
+    db.select({
+      ...getTableColumns(orders),
+      billedOn: sql<{ orderNumber: string; billNo: string | null; status: string } | null>`(
+        SELECT json_build_object('orderNumber', b."orderNumber", 'billNo', b."billNo", 'status', b.status)
+        FROM orders b WHERE b.id = ${orders.billedOnOrderId})`,
+    }).from(orders).where(orderVisibleTo(u, id)).limit(1),
+    db.select().from(orderItems).where(eq(orderItems.orderId, id)),
+    opts?.matches === true && u.roles.includes('admin') ? directBillsForOrder(db, id) : Promise.resolve([] as DirectBillCandidate[]),
+  ])
   if (!order) throw new Error('Order not found')
-  const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId))
-  return { order, items }
+  return { order, items, directBills }
+}
+
+/**
+ * The order was billed on this Direct bill (admins; owner, 4 Dec 2026): the order is closed as billed
+ * there, with the pairs received per line; the bill is not touched. Rules: lib/billing/order-match.ts.
+ * One transaction (~6 statements) + the saved row.
+ */
+export async function matchOrderToBill(orderId: number, billOrderId: number) {
+  const u = await requireRole('admin')
+  const id = Math.floor(Number(orderId))
+  const out = await db.transaction((tx) => matchOrderToDirectBill(tx, { id: u.id, name: u.name }, id, Math.floor(Number(billOrderId))))
+  const [row] = await db.select(LIST_ROW).from(orders).where(eq(orders.id, id)).limit(1)
+  return { ...out, row }
+}
+
+/**
+ * MRPs known for an article name (any of its codes), newest manufacture first — the quick buttons
+ * of the article note in New Order. One query; asked once per article when its note is opened.
+ */
+export async function getArticleMrps(artNumber: string): Promise<number[]> {
+  await requireRole('salesman', 'admin')
+  const name = String(artNumber ?? '').trim()
+  if (!name || name.length > 80) return []
+  const r = await db.execute<{ mrp: string }>(sql`
+    SELECT m.mrp FROM article_mrps m
+    WHERE m."artCode" IN (SELECT DISTINCT upper(btrim(a."artCode")) FROM articles a
+                          WHERE upper(btrim(a."artName")) = upper(${name}) AND a.active AND btrim(a."artCode") <> '')
+    GROUP BY m.mrp ORDER BY max(m."mfgYm") DESC NULLS LAST, m.mrp DESC LIMIT 8`)
+  return r.rows.map(x => Number(x.mrp)).filter(n => Number.isFinite(n) && n > 0)
 }
 
 export async function cancelOrder(orderId: number) {
@@ -269,68 +305,73 @@ export async function unassignOrder(orderId: number): Promise<{ orderId: number 
 
 // ── Bill lines ────────────────────────────────────────────────────────────────
 
-export interface PrintableBill {
-  lines: { artNumber: string; mrp: number; qty: number; hsn: string | null }[]
-  lineDiscPct: number | null
-  /** Saved amounts (sale_bills); null for a bill made before migration 0017 that is not backfilled yet. */
-  amounts: BillAmounts | null
-  /** Still unpaid on the bill (payments); 0 = paid; null = no saved bill. */
-  unpaidPaise: number | null
-}
+export type { PrintableBill } from '@/lib/billing/bill-print-data'
 
 /**
  * Lines and saved amounts of up to 100 bills, for printing / preview: ONE query whatever the number
- * of bills (was one getBillLines call per bill).
+ * of bills. `cancelled: true` (Orders detail only): a cancelled order shows its cancelled bill
+ * (lib/billing/bill-print-data.ts).
  */
-export async function getBillsForPrint(orderIds: number[]): Promise<Record<number, PrintableBill>> {
+export async function getBillsForPrint(orderIds: number[], opts: { cancelled?: boolean } = {}): Promise<Record<number, PrintableBill>> {
   await requireRole('biller', 'admin', 'accountant')
-  const ids = [...new Set((Array.isArray(orderIds) ? orderIds : []).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 100)
-  if (!ids.length) return {}
-  const rows = (await db.execute<{ id: number; lines: Array<{ artNumber: string; mrp: string; qty: number; disc: string; hsn: string | null }>; amounts: SaleBillAmountRow | null; unpaid: string | null }>(sql`
-    SELECT o.id,
-      coalesce((SELECT json_agg(json_build_object('artNumber', b."artNumber", 'mrp', b.mrp, 'qty', b.qty, 'disc', b."lineDiscPct",
-          'hsn', coalesce(b.hsn, (SELECT a.hsn FROM articles a WHERE a.hsn <> '' AND upper(btrim(a."artCode")) = upper(btrim(b."artNumber")) LIMIT 1))) ORDER BY b.id)
-        FROM bill_lines b WHERE b."orderId" = o.id), '[]') AS lines,
-      (SELECT row_to_json(x) FROM (SELECT ${sql.raw(SALE_BILL_AMOUNT_COLUMNS)} FROM sale_bills sb WHERE sb."orderId" = o.id AND sb.status = 'active' LIMIT 1) x) AS amounts,
-      (SELECT CASE WHEN sb."retailerId" IS NULL THEN 0 ELSE e."amountPaise" - coalesce((SELECT sum(a."amountPaise") FROM party_allocations a WHERE a."debitEntryId" = e.id), 0) END
-       FROM sale_bills sb LEFT JOIN party_ledger_entries e ON e."saleBillId" = sb.id AND e.kind = 'bill'
-       WHERE sb."orderId" = o.id AND sb.status = 'active' LIMIT 1) AS unpaid
-    FROM orders o WHERE o.id IN (SELECT (x)::int FROM json_array_elements_text(${JSON.stringify(ids)}::json) x)`)).rows
-  const out: Record<number, PrintableBill> = {}
-  for (const r of rows) {
-    out[Number(r.id)] = {
-      lines: r.lines.map((l) => ({ artNumber: l.artNumber, mrp: Number(l.mrp), qty: Number(l.qty), hsn: l.hsn || null })),
-      lineDiscPct: r.lines[0] ? Number(r.lines[0].disc) : null,
-      amounts: r.amounts ? amountsFromRow(r.amounts) : null,
-      unpaidPaise: r.unpaid == null ? null : Number(r.unpaid),
-    }
-  }
-  return out
+  return loadBillsForPrint(db, orderIds, { cancelled: opts?.cancelled === true })
 }
 
 /** Fetch persisted MRP lines for a billed order. */
 export async function getBillLines(orderId: number) {
   await requireRole('biller', 'admin', 'accountant')
-  // HSN: stored on the line when billed (migration 0016); older bills look it up from the article.
+  // HSN: stored on the line when billed (migration 0016); else the article's, else the most common of
+  // its group (lib/billing/hsn-guess.ts).
   const rows = (await db.execute<{ artNumber: string; mrp: string; qty: number; lineDiscPct: string; hsn: string }>(sql`
-    SELECT b."artNumber", b.mrp, b.qty, b."lineDiscPct",
-           coalesce(b.hsn, (SELECT a.hsn FROM articles a WHERE a.hsn <> '' AND upper(btrim(a."artCode")) = upper(btrim(b."artNumber")) LIMIT 1), '') AS hsn
+    WITH ${HSN_GUESS_CTE}
+    SELECT b."artNumber", b.mrp, b.qty, b."lineDiscPct", ${lineHsnSql(sql`b.hsn`, sql`b."artNumber"`)} AS hsn
     FROM bill_lines b WHERE b."orderId" = ${orderId} ORDER BY b.id`)).rows
   return rows.map(r => ({
     artNumber:   r.artNumber,
     mrp:         parseFloat(r.mrp),
     qty:         Number(r.qty),
     lineDiscPct: parseFloat(r.lineDiscPct),
+    disc:        parseFloat(r.lineDiscPct), // the row's own discount (item-wise)
     hsn:         r.hsn || null,
   }))
 }
 
 export async function getOrderWithItems(orderId: number) {
-  await requireRole('picker', 'dispatcher', 'admin', 'salesman', 'accountant', 'biller')
-  const [order] = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1)
+  const u = await requireRole('picker', 'dispatcher', 'admin', 'salesman', 'accountant', 'biller')
+  const [order] = await db.select().from(orders).where(orderVisibleTo(u, Math.floor(Number(orderId)))).limit(1)
   if (!order) throw new Error('Order not found')
   const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId))
   return { order, items }
+}
+
+/**
+ * Dispatcher's detail panel: the order's lines (salesman orders) and the bill's lines. A direct bill
+ * made at the counter has no order lines, only bill lines (lib/billing/bill-stock.ts), so the panel
+ * shows those instead of "No items found". 2 queries in parallel, only the columns the panel uses.
+ */
+export async function getDispatchDetail(orderId: number) {
+  await requireRole('dispatcher', 'admin', 'biller', 'accountant')
+  const [items, lines] = await Promise.all([
+    db.select({
+      id: orderItems.id, artNumber: orderItems.artNumber, colorNumber: orderItems.colorNumber, sizeNumber: orderItems.sizeNumber,
+      artCode: orderItems.artCode, quantityOrdered: orderItems.quantityOrdered, quantityPacked: orderItems.quantityPacked, status: orderItems.status,
+    }).from(orderItems).where(eq(orderItems.orderId, orderId)),
+    db.select({ id: billLines.id, artNumber: billLines.artNumber, mrp: billLines.mrp, qty: billLines.qty })
+      .from(billLines).where(eq(billLines.orderId, orderId)).orderBy(asc(billLines.id)),
+  ])
+  return { items, billLines: lines.map(l => ({ ...l, mrp: Number(l.mrp) })) }
+}
+
+/**
+ * The biller's scan window: the order's notes and its lines with each colour's code from the article
+ * master, so a box of a colour that was not ordered is caught (owner, 5 Dec 2026). 2 queries, like
+ * getOrderWithItems, with only the columns the scan window uses.
+ */
+export async function getOrderForScan(orderId: number) {
+  await requireRole('picker', 'dispatcher', 'admin', 'salesman', 'accountant', 'biller')
+  const [order] = await db.select({ articleNotes: orders.articleNotes }).from(orders).where(eq(orders.id, orderId)).limit(1)
+  if (!order) throw new Error('Order not found')
+  return { articleNotes: order.articleNotes, items: await orderLinesWithColour(db, orderId) }
 }
 
 export async function updateItemPacked(itemId: number, quantityPacked: number) {
@@ -394,7 +435,7 @@ export async function bulkSaveAndPackOrder(
 
 // ── Biller actions ────────────────────────────────────────────────────────────
 
-/** Returns all orders the biller can verify (status = packed) */
+/** The biller's orders: open ones to bill (pending / assigned / packed) and billed ones (Receipts). 1 query. */
 export async function getBillerQueue() {
   await requireRole('biller', 'admin', 'accountant')
   return db
@@ -406,14 +447,21 @@ export async function getBillerQueue() {
       shopkeeperPhone: orders.shopkeeperPhone,
       shopkeeperAddress: orders.shopkeeperAddress,
       status: orders.status,
+      orderedAt: orders.orderedAt,
+      // Shown on the Bills list like the Orders list (owner, 7 Dec 2026): the note and who ordered it.
+      notes: orders.notes,
+      salesmanName: sql<string | null>`(SELECT u.name FROM "user" u WHERE u.id = "orders"."salesmanId")`,
       packedAt: orders.packedAt,
       billedAt: orders.billedAt,
       billerId: orders.billerId,
       salesmanId: orders.salesmanId,
       pickerId: orders.pickerId,
       isEmergency: orders.isEmergency,
+      billAs: orders.billAs,
       // Pairs on the bill (owner, 24 Nov 2026: shown on every bill in the list). Billed orders only.
-      billedPairs: sql<number | null>`CASE WHEN ${orders.status} = 'billed' THEN (SELECT coalesce(sum(bl.qty), 0)::int FROM bill_lines bl WHERE bl."orderId" = ${orders.id}) END`,
+      // "orders".id spelled out: in a one-table select Drizzle writes ${orders.id} as a bare "id", which
+      // inside the subquery means bill_lines.id — every bill then showed 0 pairs (2 Dec 2026).
+      billedPairs: sql<number | null>`CASE WHEN ${orders.status} = 'billed' THEN (SELECT coalesce(sum(bl.qty), 0)::int FROM bill_lines bl WHERE bl."orderId" = "orders".id) END`,
       // The bill type to start from: the order's retailer, else the exact name match (as billing does).
       taxType: sql<TaxType | null>`(SELECT x."taxType" FROM retailers x
         WHERE x.id = ${orders.retailerId} OR (${orders.retailerId} IS NULL AND lower(btrim(x."partyName")) = lower(btrim(${orders.shopkeeperName})))
@@ -427,7 +475,9 @@ export async function getBillerQueue() {
         WHERE sb."orderId" = "orders".id AND sb.status = 'active' LIMIT 1)`,
     })
     .from(orders)
-    .where(inArray(orders.status, ['packed', 'billed']))
+    // Open orders too (owner, 7 Dec 2026: no Picker tab): pickers pick from the printed order and the
+    // biller bills it from the Bills tab. Same one query.
+    .where(inArray(orders.status, ['pending', 'assigned', 'packed', 'billed']))
     .orderBy(desc(orders.packedAt))
 }
 
@@ -464,39 +514,8 @@ export async function sendBackToEdit(orderId: number) {
 
 // ── Dispatcher actions ────────────────────────────────────────────────────────
 
-/** Returns all orders ready for dispatch (status = billed or dispatched) */
-export async function getPackedOrders() {
-  await requireRole('dispatcher', 'admin', 'accountant')
-  return db
-    .select({
-      id: orders.id,
-      orderNumber: orders.orderNumber,
-      shopkeeperName: orders.shopkeeperName,
-      status: orders.status,
-      packedAt: orders.packedAt,
-      totalBundles: orders.totalBundles,
-      dispatcherId: orders.dispatcherId,
-    })
-    .from(orders)
-    .where(inArray(orders.status, ['billed', 'dispatched']))
-    .orderBy(desc(orders.packedAt))
-}
-
-export async function markDispatched(orderId: number, totalBundles: number, deliveryAgentName: string) {
-  const u = await requireRole('dispatcher', 'admin')
-  await db.update(orders)
-    .set({
-      status: 'dispatched',
-      dispatcherId: u.id,
-      dispatchedAt: sql`now()`,
-      updatedAt: sql`now()`,
-      totalBundles,
-      deliveryAgentName,
-    })
-    .where(eq(orders.id, orderId))
-  revalidatePath('/orders')
-  revalidatePath('/orders/admin')
-}
+// The queue is read by lib/delivery/queue.ts (bills with their shop + delivery partners) and Pick Up
+// is pickUpBills in app/actions/delivery.ts (one or several bills, one driver).
 
 export async function markDelivered(orderId: number) {
   await requireRole('dispatcher', 'admin')

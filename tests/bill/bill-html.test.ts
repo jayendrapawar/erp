@@ -42,6 +42,13 @@ test('bill pages like the old ERP: page script, page height per paper size, arti
   assert.ok(a4.includes('data-ph="276"') && a5.includes('data-ph="195"'))
   assert.ok(a4.includes('<script>') && a4.includes("'Continued on page '"))
   assert.equal((a4.match(/data-art="PUG0"/g) ?? []).length, 10)   // the name to repeat at the top of a page
+  assert.equal((a4.match(/<td class="art">PUG0<\/td>/g) ?? []).length, 10) // printed on every row (owner, 14 Dec 2026)
+})
+
+test('an article at two MRPs prints its name on both rows (owner, 14 Dec 2026)', () => {
+  const two = [{ artNumber: 'FL0330G', mrp: 229.5, qty: 4 }, { artNumber: 'FL0330G', mrp: 244.5, qty: 4 }]
+  const html = buildInvoiceHtml({ vendor: { name: 'X' }, order: { orderNumber: 'B-1' }, lines: two, template: DEFAULT_BILL_TEMPLATE })
+  assert.equal((html.match(/<td class="art">FL0330G<\/td>/g) ?? []).length, 2)
 })
 
 test('saved amounts print exactly: without GST, round-off, walk-in (migration 0017)', async () => {
@@ -64,4 +71,70 @@ test('saved amounts print exactly: without GST, round-off, walk-in (migration 00
   // The heading can never be set to "TAX INVOICE" for a bill without GST.
   assert.equal(normalizeBillTemplate({ untaxedHeading: 'Tax  Invoice' }).untaxedHeading, 'BILL')
   assert.equal(normalizeBillTemplate({ untaxedHeading: 'ESTIMATE' }).untaxedHeading, 'ESTIMATE')
+})
+
+test('Sai bills print SAI, walk-in bills SHREEJI UDHNA, both without GSTIN; GST bills print the shop (2 Dec 2026)', async () => {
+  const { amountsFromLines } = await import('../../lib/billing/bill-amounts')
+  const { templateForBill } = await import('../../lib/bill-template')
+  const base = { vendor: { name: 'Ramesh' }, order: { orderNumber: 'ORD-1', billNo: 'E7' }, lines, lineDiscPct: 30, template: DEFAULT_BILL_TEMPLATE }
+  const body = (h: string) => h.replace(/<style>[\s\S]*?<\/style>/, '')
+  const sai = body(buildInvoiceHtml({ ...base, amounts: amountsFromLines(lines, 30, 'untaxed') }))
+  assert.ok(sai.includes('>SAI<') && sai.includes('For SAI') && !sai.includes('SHAYONA SHOE PALACE') && !sai.includes('GSTIN'))
+  const gst = body(buildInvoiceHtml({ ...base, amounts: amountsFromLines(lines, 30, 'intra_state') }))
+  assert.ok(gst.includes('SHAYONA SHOE PALACE') && gst.includes('GSTIN') && !gst.includes('>SAI<'))
+  const walk = body(buildInvoiceHtml({ ...base, amounts: { ...amountsFromLines(lines, 30, 'untaxed'), walkIn: true } }))
+  assert.ok(walk.includes('>SHREEJI UDHNA<') && walk.includes('For SHREEJI UDHNA') && !walk.includes('SHAYONA SHOE PALACE') && !walk.includes('GSTIN') && !walk.includes('>SAI<'))
+  // The names are editable in Master; empty falls back to the default.
+  assert.equal(templateForBill(normalizeBillTemplate({ saiShopName: 'Sai Footwear' }), { taxType: 'untaxed' }).shopName, 'Sai Footwear')
+  assert.equal(templateForBill(normalizeBillTemplate({ walkInShopName: 'Shreeji' }), { taxType: 'untaxed', walkIn: true }).shopName, 'Shreeji')
+  assert.equal(normalizeBillTemplate({ saiShopName: '  ' }).saiShopName, 'SAI')
+  assert.equal(normalizeBillTemplate({ walkInShopName: '' }).walkInShopName, 'SHREEJI UDHNA')
+})
+
+test('item-wise discount: a Disc column only when rows differ, each row at its own rate (2 Dec 2026)', async () => {
+  const { buildBillPdf } = await import('../../lib/bill-pdf')
+  const base = { vendor: { name: 'Om Shoes' }, order: { orderNumber: 'ORD-9', billNo: 'E9' }, lineDiscPct: 30, template: DEFAULT_BILL_TEMPLATE }
+  const strip = (h: string) => h.replace(/<style>[\s\S]*?<\/style>/g, '').replace(/<script>[\s\S]*?<\/script>/g, '')
+  const plain = strip(buildInvoiceHtml({ ...base, lines: [{ artNumber: 'A1', mrp: 400, qty: 2, disc: 30 }, { artNumber: 'B1', mrp: 200, qty: 1 }] }))
+  assert.ok(plain.includes('Disc 30%') && !plain.includes('>Disc<'))
+  const mixed = strip(buildInvoiceHtml({ ...base, lines: [{ artNumber: 'A1', mrp: 400, qty: 2, disc: 25 }, { artNumber: 'B1', mrp: 200, qty: 1 }] }))
+  assert.ok(mixed.includes('>Disc<') && mixed.includes('>25%<') && mixed.includes('>30%<') && !mixed.includes('Disc 30%'))
+  assert.ok(mixed.includes('300.00'))  // 400 less 25 % = 300 a pair (not 280)
+  // Same columns in every row: header, body and total row.
+  const cells = (row: string) => (row.match(/<t[hd]\b/g) ?? []).length
+  const [head] = mixed.match(/<thead>[\s\S]*?<\/thead>/)!
+  const [foot] = mixed.match(/<tfoot>[\s\S]*?<\/tfoot>/)!
+  const [firstRow] = mixed.match(/<tr data-art[\s\S]*?<\/tr>/)!
+  assert.equal(cells(head), cells(foot)); assert.equal(cells(head), cells(firstRow))
+  const pdf = await buildBillPdf({ ...base, lines: [{ artNumber: 'A1', mrp: 400, qty: 2, disc: 25 }, { artNumber: 'B1', mrp: 200, qty: 1 }] })
+  assert.ok(pdf.length > 1000)
+})
+
+test('total bundles print big at the top of the bill, only when given (4 Dec 2026)', async () => {
+  const { cleanBundles } = await import('../../lib/billing/bundles')
+  assert.equal(cleanBundles(''), null); assert.equal(cleanBundles(0), null); assert.equal(cleanBundles('abc'), null)
+  assert.equal(cleanBundles('4'), 4); assert.equal(cleanBundles(2.7), 2); assert.equal(cleanBundles(5000), 999)
+  const strip = (h: string) => h.replace(/<style>[\s\S]*?<\/style>/g, '').replace(/<script>[\s\S]*?<\/script>/g, '')
+  const base = { vendor: { name: 'X' }, lines, template: DEFAULT_BILL_TEMPLATE }
+  const withB = strip(buildInvoiceHtml({ ...base, order: { orderNumber: 'B-1', bundles: 7 } }))
+  assert.match(withB, /class="bundles"><div class="bl">BUNDLES<\/div><div class="bn">7<\/div>/)
+  // Inside the header block that every page repeats.
+  const [top] = withB.match(/<div class="bill-top">[\s\S]*?<table class="lines">/)!
+  assert.ok(top.includes('class="bundles"'))
+  for (const b of [null, 0, undefined]) {
+    assert.ok(!strip(buildInvoiceHtml({ ...base, order: { orderNumber: 'B-1', bundles: b } })).includes('class="bundles"'))
+  }
+  const a5 = buildInvoiceHtml({ ...base, pageSize: 'A5', order: { orderNumber: 'B-1', bundles: 3 } })
+  assert.ok(a5.includes('class="bn">3<'))
+})
+
+test('cartons print with the bundles as 7B/2K (5 Dec 2026)', () => {
+  const strip = (h: string) => h.replace(/<style>[\s\S]*?<\/style>/g, '').replace(/<script>[\s\S]*?<\/script>/g, '')
+  const base = { vendor: { name: 'X' }, lines, template: DEFAULT_BILL_TEMPLATE }
+  assert.match(strip(buildInvoiceHtml({ ...base, order: { orderNumber: 'B-1', bundles: 7, cartons: 2 } })),
+    /class="bundles"><div class="bl">PACKAGES<\/div><div class="bn">7B\/2K<\/div>/)
+  // Cartons only.
+  assert.match(strip(buildInvoiceHtml({ ...base, order: { orderNumber: 'B-1', cartons: 2 } })), /<div class="bn">2K<\/div>/)
+  // No cartons: the bundles box as before.
+  assert.match(strip(buildInvoiceHtml({ ...base, order: { orderNumber: 'B-1', bundles: 7, cartons: null } })), /<div class="bl">BUNDLES<\/div><div class="bn">7<\/div>/)
 })

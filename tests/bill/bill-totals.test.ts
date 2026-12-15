@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_BILL_RATES, billRatesFor, bpToPct, cleanBillRates, computeBillTotals, defaultDiscountBp, ratePaise, ratesBp, toPaise } from '../../lib/billing/bill-totals'
+import { DEFAULT_BILL_RATES, billRatesFor, bpToPct, cleanBillRates, computeBillTotals, defaultDiscountBp, ratePaise, ratesBp, receivedProblem, toPaise, withReceived } from '../../lib/billing/bill-totals'
 import { normalizeBillTemplate } from '../../lib/bill-template'
 import { billTotals } from '../../lib/bill-html'
 import { amountsFromTotals, billTotalRows, formatRs } from '../../lib/billing/bill-amounts'
@@ -95,4 +95,45 @@ test('editable rates: defaults until typed; typed rates change the totals; bad v
   // Master → Bill template keeps the rates; odd values fall back to the defaults.
   assert.equal(normalizeBillTemplate({ discountPct: '3.5', igstPct: 500 }).discountPct, 3.5)
   assert.equal(normalizeBillTemplate({ igstPct: 500 }).igstPct, 5)
+})
+
+// ── Item-wise discount (Direct Billing, owner 2 Dec 2026) ──
+import { cleanLineDiscounts, hasItemDiscounts, lineDiscKey, lineDiscOf } from '../../lib/billing/bill-totals'
+
+test('item-wise discount: a row with its own % is billed at it, the rest at the bill %', () => {
+  const same = computeBillTotals(lines, 30, 'intra_state')
+  const own = computeBillTotals([{ ...lines[0], disc: 25 }, lines[1], { ...lines[2], disc: null }], 30, 'intra_state')
+  // Row 1 at 25 %: 339.50 × 0.75 = 254.625 → 255 a pair, instead of 238.
+  assert.equal(own.grossPaise - same.grossPaise, (25500 - 23800) * 20)
+  // A row at the bill's % changes nothing.
+  assert.deepEqual(computeBillTotals(lines.map((l) => ({ ...l, disc: 30 })), 30, 'intra_state'), same)
+  assert.equal(lineDiscOf({ disc: '' }, 30), 30)
+  assert.equal(lineDiscOf({ disc: 0 }, 30), 0)
+})
+
+test('item-wise discount: keys, cleaning and the print switch', () => {
+  assert.equal(lineDiscKey(' sf2115g ', 499.5), 'SF2115G|49950')
+  assert.deepEqual(cleanLineDiscounts({ 'SF2115G|49950': 25, 'X|100': 30, 'Y|100': 101, 'Z|100': '', bad: 10, 'W|100': '12.345' }, 30),
+    { 'SF2115G|49950': 25, 'W|100': 12.35 })
+  assert.deepEqual(cleanLineDiscounts(null, 30), {})
+  assert.equal(hasItemDiscounts([{ disc: 30 }, {}], 30), false)
+  assert.equal(hasItemDiscounts([{ disc: 30 }, { disc: 25 }], 30), true)
+})
+
+test('walk-in amount received: the bill total becomes it, the gap is the round off', () => {
+  // 3 pairs at MRP 999 → rate 700 each = 2100, 5 % bill disc → 1995, no GST.
+  const t = computeBillTotals([{ mrp: 999, qty: 3 }], 30, 'untaxed', { discountBp: 500 })
+  assert.equal(t.grandTotalPaise, 199500)
+  const r = withReceived(t, 190000)
+  assert.equal(r.grandTotalPaise, 190000)
+  assert.equal(r.roundOffPaise, -9500)
+  assert.equal(r.netPaise, t.netPaise)
+  assert.equal(r.grossPaise + 0 - r.discountPaise + r.roundOffPaise, r.grandTotalPaise)
+  assert.deepEqual(withReceived(t, null), t)
+  assert.equal(receivedProblem(t, 199500), null) // same as the bill
+  assert.match(receivedProblem(t, 200000)!, /more than the bill/)
+  assert.match(receivedProblem(t, 179000)!, /10 %/) // 1995 − 10 % = 1795.50
+  assert.equal(receivedProblem(t, 179600), null)
+  assert.match(receivedProblem(t, 190050)!, /whole rupees/)
+  assert.throws(() => withReceived(t, 0), /whole rupees/)
 })

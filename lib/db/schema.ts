@@ -1,5 +1,6 @@
-import { pgTable, text, timestamp, boolean, serial, integer, jsonb, numeric, unique, pgEnum, index, uniqueIndex, check, bigserial, bigint, uuid, primaryKey } from 'drizzle-orm/pg-core'
+import { pgTable, text, timestamp, boolean, serial, integer, jsonb, numeric, unique, pgEnum, index, uniqueIndex, check, bigserial, bigint, uuid, primaryKey, date, type AnyPgColumn } from 'drizzle-orm/pg-core'
 import { sql } from 'drizzle-orm'
+import type { ArticleNotes } from '../orders/article-notes'
 
 // --- Better Auth required tables -------------------------------------------
 // Column names are camelCase to match Better Auth's defaults. Do not rename.
@@ -65,6 +66,8 @@ export const verification = pgTable('verification', {
 export const retailers = pgTable('retailers', {
   id:         text('id').primaryKey(),
   partyName:  text('partyName').notNull(),
+  /** Code in the old billing software (350014, 35A022, …); '' = none (migration 0034). */
+  partyCode:  text('partyCode').notNull().default(''),
   gst:        text('gst').notNull().default(''),
   phone:      text('phone').notNull().default(''),
   /** For bills sent by email (migration 0014); '' = none. */
@@ -93,6 +96,7 @@ export const retailers = pgTable('retailers', {
 }, (t) => [
   index('retailers_party_name_idx').on(t.partyName),
   uniqueIndex('retailers_shop_phone_key').on(t.shopPhone).where(sql`${t.shopPhone} <> ''`),
+  uniqueIndex('retailers_party_code_key').on(t.partyCode).where(sql`${t.partyCode} <> ''`),
 ])
 
 /** @deprecated The table holds retailers. Use `retailers`. */
@@ -154,6 +158,8 @@ export const articles = pgTable('articles', {
   division:  text('division'),
   /** Gents, Ladies, Kids or Baby (from the article list; never derived from the code). Migration 0010. */
   segment:   text('segment'),
+  /** Shop type: Sandal, Slipper, School, Shoes … from the owner's list (migration 0029). NULL = not given. */
+  productType: text('productType'),
   /** HSN code for the bill (migration 0016); from Relaxo proforma invoices, editable in Master. '' = not known. */
   hsn:       text('hsn').notNull().default(''),
   catalogArticleId: integer('catalogArticleId').references(() => catalogArticles.id, { onDelete: 'restrict' }),
@@ -199,6 +205,34 @@ export const articlePhotos = pgTable('article_photos', {
 ])
 
 export type ArticlePhoto = typeof articlePhotos.$inferSelect
+
+/** Extra discount % off MRP in the retailer shop (migration 0029). color '' = every colour of the article name. */
+export const shopDiscounts = pgTable('shop_discounts', {
+  id:        serial('id').primaryKey(),
+  artName:   text('artName').notNull(),
+  color:     text('color').notNull().default(''),
+  pct:       numeric('pct', { precision: 5, scale: 2 }).notNull(),
+  /** Last day of the discount (YYYY-MM-DD); NULL = until removed. */
+  endsOn:    date('endsOn', { mode: 'string' }),
+  note:      text('note').notNull().default(''),
+  createdBy: text('createdBy').references(() => user.id, { onDelete: 'set null' }),
+  createdAt: timestamp('createdAt', { withTimezone: true }).notNull().defaultNow(),
+  updatedBy: text('updatedBy').references(() => user.id, { onDelete: 'set null' }),
+  updatedAt: timestamp('updatedAt', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('shop_discounts_name_colour_key').on(sql`upper(btrim(${t.artName}))`, sql`lower(btrim(${t.color}))`),
+])
+
+/** Shop home page made in the editor (migration 0029): draft for staff, published for retailers. */
+export const shopPages = pgTable('shop_pages', {
+  slug:        text('slug').primaryKey(),
+  draft:       jsonb('draft'),
+  published:   jsonb('published'),
+  draftAt:     timestamp('draftAt', { withTimezone: true }),
+  draftBy:     text('draftBy').references(() => user.id, { onDelete: 'set null' }),
+  publishedAt: timestamp('publishedAt', { withTimezone: true }),
+  publishedBy: text('publishedBy').references(() => user.id, { onDelete: 'set null' }),
+})
 
 export const articleScanLinks = pgTable('article_scan_links', {
   id: serial('id').primaryKey(),
@@ -347,6 +381,21 @@ export const orderItemStatusEnum = pgEnum('order_item_status', [
   'out_of_stock',
 ])
 
+/** Tempo drivers who take bills to the shops (migration 0026; Master → Delivery partners). */
+export const deliveryPartners = pgTable('delivery_partners', {
+  id:        serial('id').primaryKey(),
+  name:      text('name').notNull(),
+  phone:     text('phone').notNull().default(''),
+  /** Areas / towns they go to, as typed. Matched to a shop's area, city or address (lib/delivery/match.ts). */
+  areas:     text('areas').array().notNull().default(sql`'{}'::text[]`),
+  notes:     text('notes').notNull().default(''),
+  status:    text('status').$type<'active' | 'inactive'>().notNull().default('active'),
+  createdAt: timestamp('createdAt', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updatedAt', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('delivery_partners_name_key').on(sql`lower(${t.name})`),
+])
+
 export const orders = pgTable('orders', {
   id:                serial('id').primaryKey(),
   orderNumber:       text('orderNumber').notNull().unique(),
@@ -360,11 +409,23 @@ export const orders = pgTable('orders', {
   retailerId:        text('retailerId').references(() => retailers.id, { onDelete: 'restrict' }),
   status:            orderStatusEnum('status').notNull().default('pending'),
   notes:             text('notes'),
+  /** Per-article note (migration 0025; lib/orders/article-notes.ts): { "<ARTICLE>": { mrp? | mix?, text? } }. */
+  articleNotes:      jsonb('articleNotes').$type<ArticleNotes>().notNull().default({}),
   totalBundles:      integer('totalBundles'),
+  /** Cartons next to the bundles (migration 0030), shown as "7B/2K" (lib/billing/bundles.ts); NULL = none. */
+  totalCartons:      integer('totalCartons'),
   deliveryAgentName: text('deliveryAgentName'),
+  /** The saved driver who took it (migration 0026); NULL for a typed name. The name stays in deliveryAgentName. */
+  deliveryPartnerId: integer('deliveryPartnerId').references(() => deliveryPartners.id),
   isEmergency:       boolean('isEmergency').notNull().default(false),
+  /** Billed on a Direct bill instead (migration 0028; lib/billing/order-match.ts): that bill's order row. The order is cancelled. */
+  billedOnOrderId:   integer('billedOnOrderId').references((): AnyPgColumn => orders.id),
   /** Who placed it (migration 0015): staff, or a retailer in the shop. */
   source:            text('source').$type<'staff' | 'retailer'>().notNull().default('staff'),
+  /** Shayona / Sai / Cash (migration 0038; lib/orders/bill-as.ts): the bill it opens as. The biller can change it. */
+  billAs:            text('billAs').$type<'shayona' | 'sai' | 'cash'>().notNull().default('shayona'),
+  /** The phone's id for a salesman's order (migration 0032; lib/outbox.ts): a resend saves once. Unique when set. */
+  clientId:          uuid('clientId'),
   /** Official sale bill number, given when billed (migration 0016; lib/billing/bill-number.ts). */
   billNo:            text('billNo'),
   orderedAt:         timestamp('orderedAt').notNull().defaultNow(),
@@ -375,6 +436,19 @@ export const orders = pgTable('orders', {
   createdAt:         timestamp('createdAt').notNull().defaultNow(),
   updatedAt:         timestamp('updatedAt').notNull().defaultNow(),
 })
+
+/** Helpers who picked part of an order (migration 0037; lib/orders/picker-splits.ts). The main picker (orders.pickerId) gets the rest. */
+export const orderPickerSplits = pgTable('order_picker_splits', {
+  id:        serial('id').primaryKey(),
+  orderId:   integer('orderId').notNull().references(() => orders.id, { onDelete: 'cascade' }),
+  pickerId:  text('pickerId').references(() => user.id, { onDelete: 'set null' }),
+  pairs:     integer('pairs').notNull(),
+  createdAt: timestamp('createdAt').notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('order_picker_splits_order_picker').on(t.orderId, t.pickerId),
+  index('order_picker_splits_picker').on(t.pickerId),
+  check('order_picker_splits_pairs_check', sql`${t.pairs} > 0`),
+])
 
 export const billLines = pgTable('bill_lines', {
   id:          serial('id').primaryKey(),
@@ -613,7 +687,8 @@ export const cartonAssortments = pgTable('carton_assortments', {
 
 // --- Billing takes stock out (migration 0006) ---
 
-export interface DraftManualLine { artNumber: string; mrp: number; qty: number }
+/** A box added by hand (no QR). Size and colour are optional (owner, 28 Nov 2026); kept on the draft row. */
+export interface DraftManualLine { artNumber: string; mrp: number; qty: number; size?: string; colour?: string }
 
 /** A Direct Bill from its first scan until it is generated or discarded. */
 export const directBillDrafts = pgTable('direct_bill_drafts', {
@@ -626,6 +701,8 @@ export const directBillDrafts = pgTable('direct_bill_drafts', {
   shopkeeperAddress: text('shopkeeperAddress'),
   lineDiscPct:       numeric('lineDiscPct', { precision: 5, scale: 2 }).notNull().default('30'),
   manualLines:       jsonb('manualLines').$type<DraftManualLine[]>().notNull().default([]),
+  /** Item-wise discount (migration 0023): "ARTICLE|mrpPaise" → %, only rows that differ from lineDiscPct. */
+  lineDiscounts:     jsonb('lineDiscounts').$type<Record<string, number>>().notNull().default({}),
   orderId:           integer('orderId').references(() => orders.id, { onDelete: 'set null' }),
   createdAt:         timestamp('createdAt', { withTimezone: true }).notNull().defaultNow(),
   updatedAt:         timestamp('updatedAt', { withTimezone: true }).notNull().defaultNow(),
@@ -692,6 +769,14 @@ export const purchaseBills = pgTable('purchase_bills', {
   receivedAt:     timestamp('receivedAt', { withTimezone: true }),
   cancelledAt:    timestamp('cancelledAt', { withTimezone: true }),
   cancelReason:   text('cancelReason'),
+  // Safexpress tracking, latest answer only (migration 0024, lib/purchases/safexpress.ts).
+  transportWaybill:   text('transportWaybill'),
+  transportStatus:    text('transportStatus'),
+  transportNote:      text('transportNote'),
+  transportAt:        timestamp('transportAt', { withTimezone: true }),
+  transportEta:       text('transportEta'),
+  transportCheckedAt: timestamp('transportCheckedAt', { withTimezone: true }),
+  transportWaybillOn: text('transportWaybillOn'),
 }, (t) => [
   uniqueIndex('purchase_bills_ref_unique').on(t.refNo),
   uniqueIndex('purchase_bills_file_unique').on(t.fileSha256),
@@ -737,6 +822,12 @@ export const cartonReceipts = pgTable('carton_receipts', {
   assortmentId:  integer('assortmentId').references(() => cartonAssortments.id),
   postedAt:      timestamp('postedAt', { withTimezone: true }),
   postedPairs:   integer('postedPairs'),
+  /**
+   * Stocktake carton whose article + colour (or a size) was not in the master when counted: the
+   * pairs per size chosen then. Waiting while postedAt is null; posted when the article is added
+   * (lib/inventory/waiting-cartons.ts). Migration 0035.
+   */
+  waitingSizes:  jsonb('waitingSizes').$type<AssortmentSize[]>(),
   status:        text('status').$type<'active' | 'voided'>().notNull().default('active'),
   userId:        text('userId').references(() => user.id, { onDelete: 'set null' }),
   userName:      text('userName').notNull().default(''),
@@ -746,6 +837,43 @@ export const cartonReceipts = pgTable('carton_receipts', {
   voidReason:    text('voidReason'),
 }, (t) => [
   uniqueIndex('carton_receipts_active_label').on(t.dedupeKey).where(sql`status = 'active'`),
+  index('carton_receipts_waiting').on(t.articleCode, t.colourCode).where(sql`"waitingSizes" IS NOT NULL AND "postedAt" IS NULL AND status = 'active'`),
+])
+
+// --- Carton ↔ box lists from Relaxo (migration 0040; docs/architecture/carton-box-links.md) ---
+
+export const cartonBoxImports = pgTable('carton_box_imports', {
+  id:        serial('id').primaryKey(),
+  fileName:  text('fileName').notNull().default(''),
+  boxes:     integer('boxes').notNull().default(0),
+  cartons:   integer('cartons').notNull().default(0),
+  userId:    text('userId').references(() => user.id, { onDelete: 'set null' }),
+  userName:  text('userName').notNull().default(''),
+  createdAt: timestamp('createdAt', { withTimezone: true }).notNull().defaultNow(),
+})
+
+/** One box of a Relaxo carton list, and the stock fix already applied for it (pairs per provenance). */
+export const cartonBoxes = pgTable('carton_boxes', {
+  id:           bigserial('id', { mode: 'number' }).primaryKey(),
+  importId:     integer('importId').notNull().references(() => cartonBoxImports.id),
+  cartonKey:    text('cartonKey').notNull(),
+  cartonRaw:    text('cartonRaw').notNull(),
+  boxKey:       text('boxKey').notNull(),
+  boxRaw:       text('boxRaw').notNull(),
+  articleCode:  text('articleCode').notNull().default(''),
+  colourCode:   text('colourCode').notNull().default(''),
+  sizeLabel:    text('sizeLabel').notNull().default(''),
+  mrp:          numeric('mrp', { precision: 10, scale: 2 }),
+  fixCarton:    integer('fixCarton').notNull().default(0),
+  fixScanned:   integer('fixScanned').notNull().default(0),
+  fixUnscanned: integer('fixUnscanned').notNull().default(0),
+  fixSeq:       integer('fixSeq').notNull().default(0),
+  fixedAt:      timestamp('fixedAt', { withTimezone: true }),
+  fixedBy:      text('fixedBy').references(() => user.id, { onDelete: 'set null' }),
+  createdAt:    timestamp('createdAt', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('carton_boxes_box').on(t.boxKey),
+  index('carton_boxes_carton').on(t.cartonKey),
 ])
 
 // --- Payments: party ledger (migration 0017; docs/architecture/payments.md) ---

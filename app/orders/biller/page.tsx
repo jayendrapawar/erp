@@ -4,8 +4,8 @@ import { db } from '@/lib/db'
 import { vendors } from '@/lib/db/schema'
 import { eq, asc } from 'drizzle-orm'
 import { getBillerQueue } from '@/app/actions/orders'
-import { loadCatalogue } from '@/app/actions/catalogue'
-import { BillerDashboard } from './biller-dashboard'
+import { getCatalogueVersion } from '@/lib/catalog/version'
+import { BillerWithCatalogue } from '@/components/orders/with-catalogue'
 import { listPickerChoices } from '@/lib/orders/pickers'
 import type { BillingVendor } from '@/components/billing-scanner-page'
 
@@ -16,15 +16,15 @@ export default async function BillerPage() {
   const me = await requirePageUser({ anyRole: ['biller', 'admin'], elseTo: '/orders' })
   currentBillerId = me.id
 
-  const [billerOrders, vendorRows, catalogue, pickers] = await Promise.all([
+  // Catalogue version only; the phone keeps the catalogue (audit PERF-02).
+  const [billerOrders, vendorRows, catalogueVersion, pickers] = await Promise.all([
     getBillerQueue(),
     db.select(retailerColumns).from(vendors).where(eq(vendors.status, 'active')).orderBy(asc(vendors.partyName)),
-    loadCatalogue(),
+    getCatalogueVersion(db),
     listPickerChoices(db),
   ])
 
   const billingVendors: BillingVendor[] = vendorRows.map(toBillingVendor)
 
-  const articleNumbers = catalogue.articles.map(a => a.artNumber)
-  return <BillerDashboard orders={billerOrders} currentBillerId={currentBillerId} vendors={billingVendors} articles={articleNumbers} pickers={pickers} />
+  return <BillerWithCatalogue orders={billerOrders} currentBillerId={currentBillerId} vendors={billingVendors} catalogueVersion={catalogueVersion} pickers={pickers} />
 }

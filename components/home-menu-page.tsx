@@ -1,9 +1,12 @@
 'use client'
 
+import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { ScanBarcode, ShoppingCart, Package, BookOpen, BarChart2, Boxes, Wallet } from 'lucide-react'
-import { hasPermission, parseRoles, type Permission } from '@/lib/permissions'
+import { ShoppingCart, Package, BookOpen, BarChart2, Boxes, Wallet, Loader2 } from 'lucide-react'
+import { hasPermission, parseRoles, pickerOnly, type Permission } from '@/lib/permissions'
 import { PageNav } from '@/components/page-nav'
+import { MyWorkCard } from '@/components/orders/my-work-card'
+import type { MyWork } from '@/lib/reports/pickers'
 import { useLanguage } from '@/lib/language-context'
 import type { TranslationKey } from '@/lib/translations'
 
@@ -19,16 +22,8 @@ interface MenuItem {
   permission: Permission
 }
 
+// The godown stocktake (/scanner) is opened from Inventory → Stocktake, not from here (owner, 6 Dec 2026).
 const MENU_ITEMS: MenuItem[] = [
-  {
-    label: 'scanner',
-    description: 'descScanner',
-    href: '/scanner',
-    icon: ScanBarcode,
-    color: 'bg-blue-50 text-blue-600 dark:bg-blue-950 dark:text-blue-400',
-    border: 'border-blue-200 dark:border-blue-800',
-    permission: 'scan.record',
-  },
   {
     label: 'navInventory',
     description: 'descInventory',
@@ -81,15 +76,38 @@ const MENU_ITEMS: MenuItem[] = [
     icon: BarChart2,
     color: 'bg-rose-50 text-rose-600 dark:bg-rose-950 dark:text-rose-400',
     border: 'border-rose-200 dark:border-rose-800',
-    permission: 'users.view',
+    permission: 'reports.view',
   },
 ]
 
-export function HomeMenuPage({ role }: { role: string }) {
+export function HomeMenuPage({ role, work = null }: { role: string; work?: MyWork | null }) {
   const router = useRouter()
   const { t } = useLanguage()
+  // The tapped tile shows it is opening at once (owner, 15 Dec 2026: a tap gave no sign while the
+  // server prepared the page). Tiles are not prefetched: that would cost ~6 server calls per Home visit.
+  const [opening, startOpening] = useTransition()
+  const [target, setTarget] = useState<string | null>(null)
   const userRoles = parseRoles(role)
-  const visible = MENU_ITEMS.filter(item => hasPermission(userRoles, item.permission))
+  const isPicker = userRoles.includes('picker')
+  // A picker with no other role sees only his own pairs and pay (owner, 7 Dec 2026).
+  const visible = pickerOnly(userRoles) ? [] : MENU_ITEMS.filter(item => hasPermission(userRoles, item.permission))
+
+  if (pickerOnly(userRoles)) {
+    return (
+      <div className="flex min-h-[100dvh] flex-col bg-background px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <header className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="truncate text-xl font-bold tracking-tight text-foreground sm:text-2xl">{t('appName')}</h1>
+            <p className="truncate text-xs text-muted-foreground sm:text-sm">My pairs and pay</p>
+          </div>
+          <PageNav hideHome />
+        </header>
+        <div className="mx-auto w-full max-w-md py-4">
+          <MyWorkCard work={work} large />
+        </div>
+      </div>
+    )
+  }
 
   const rows = Math.max(1, Math.ceil(visible.length / 2))
 
@@ -105,6 +123,9 @@ export function HomeMenuPage({ role }: { role: string }) {
         <PageNav hideHome />
       </header>
 
+      {/* Picker with other roles too: his pairs and pay above the tiles. */}
+      {isPicker && <div className="mx-auto mt-3 w-full max-w-md shrink-0"><MyWorkCard work={work} /></div>}
+
       {visible.length === 0 ? (
         <div className="mx-auto mt-6 w-full max-w-md rounded-2xl border border-border bg-card p-6 text-center text-sm text-muted-foreground">
           {t('homeNoRole')}
@@ -117,14 +138,16 @@ export function HomeMenuPage({ role }: { role: string }) {
           >
             {visible.map(({ label, description, href, icon: Icon, color, border, badge }) => {
               const disabled = href === '#'
+              const busy = opening && target === href
               return (
                 <button
                   key={label}
-                  onClick={() => { if (!disabled) router.push(href) }}
+                  onClick={() => { if (disabled) return; setTarget(href); startOpening(() => router.push(href)) }}
                   disabled={disabled}
+                  aria-busy={busy || undefined}
                   className={`relative flex min-h-0 flex-col items-center justify-center gap-2 overflow-hidden rounded-2xl border ${border} bg-card p-3 text-center shadow-sm transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                     disabled ? 'opacity-60 cursor-not-allowed' : 'hover:shadow-md active:scale-95'
-                  }`}
+                  } ${busy ? 'ring-2 ring-primary' : ''}`}
                 >
                   {badge && (
                     <span className="absolute top-2.5 right-2.5 rounded-full bg-green-500 px-1.5 py-0.5 text-[10px] font-semibold text-white leading-none">
@@ -137,9 +160,10 @@ export function HomeMenuPage({ role }: { role: string }) {
                     </span>
                   )}
                   <span className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-xl [@media(max-height:600px)]:h-10 [@media(max-height:600px)]:w-10 ${color}`}>
-                    <Icon className="h-6 w-6" />
+                    {busy ? <Loader2 className="h-6 w-6 animate-spin" aria-hidden /> : <Icon className="h-6 w-6" />}
                   </span>
                   <span className="text-sm font-semibold text-foreground">{t(label)}</span>
+                  {busy && <span className="text-xs font-medium text-primary">Opening…</span>}
                   {/* Short phones: the name alone keeps every tile on screen. */}
                   <span className="line-clamp-2 text-xs leading-snug text-muted-foreground [@media(max-height:640px)]:hidden">{t(description)}</span>
                 </button>

@@ -1,22 +1,26 @@
 'use server'
 
 import { stampBillLineHsn } from '@/lib/billing/bill-number'
-import { billingPartyFor, cancelSaleBill, freezeSaleBill, isTaxType, notInMasterMessage, type TaxType, type WalkIn } from '@/lib/billing/sale-bill'
+import { repeatedBill } from '@/lib/billing/bill-repeat'
+import { billingPartyFor, cancelSaleBill, cleanWalkIn, freezeSaleBill, isTaxType, notInMasterMessage, type TaxType, type WalkIn } from '@/lib/billing/sale-bill'
 import type { BillRates } from '@/lib/billing/bill-totals'
 import { applyAdvance } from '@/lib/payments/payments'
 import type { BillTotalsPaise } from '@/lib/billing/bill-totals'
-import { audit } from '@/lib/audit'
 import { recordReceivedPairs } from '@/lib/billing/received-pairs'
+import { cleanBundles, cleanCartons } from '@/lib/billing/bundles'
+import { moveDraftToOrder, openOrdersForParty, type OpenPartyOrder } from '@/lib/billing/order-match'
 import { assertPickerChoice } from '@/lib/orders/pickers'
 import { editBillByScan, loadBillForEdit, type BillForEdit, type EditedBill } from '@/lib/billing/edit-bill'
+import { cancelOrderBill, restoreCancelledBill, type RestoredBill } from '@/lib/billing/cancel-bill'
+import { openAdminBillEdit, saveAdminBillEdit, type AdminEditInput, type AdminEditedBill, type BillEditOpen } from '@/lib/billing/admin-edit-bill'
 import { and, eq, sql } from 'drizzle-orm'
 import { db } from '@/lib/db'
 import { billLines, orders } from '@/lib/db/schema'
 import { requireAnyRole } from '@/lib/authz'
 import { hasPermission } from '@/lib/permissions'
 import {
-  addDraftScan, createDraft, discardDraft, generateDirectBill, listOpenDrafts, loadDraft, recordOrderScans, releaseOrderScans, removeDraftScans, saveDraftHeader,
-  type AddScanOutcome, type DraftDetail, type DraftHeader, type DraftSummary, type GeneratedBill, type StockOutCounts,
+  addDraftScan, createDraft, discardDraft, generateDirectBill, listOpenDrafts, loadDraft, openOrderDraft, recordOrderScans, removeDraftScans, saveDraftHeader,
+  type AddScanOutcome, type DraftDetail, type DraftHeader, type DraftSummary, type GeneratedBill, type OrderForDirectBill, type StockOutCounts,
 } from '@/lib/billing/bill-stock'
 
 // Direct Billing (formerly "Emergency Bill") and order invoices. Every box a biller scans is
@@ -34,6 +38,18 @@ export async function getOpenDirectBillDrafts(): Promise<DraftSummary[]> {
 
 export async function startDirectBillDraft(header: Partial<DraftHeader> = {}): Promise<number> {
   return createDraft(db, await biller(), header)
+}
+
+/**
+ * ⚡ Direct bill on an order (owner 27 Nov 2026: bill it right there on the Direct Billing screen).
+ * Admins: any pending / assigned order (⚡ on the Orders list). Billers: orders already sent to them
+ * as a Direct bill (Bills tab). The order's draft (new or the one left open), its lines and picker.
+ */
+export async function openDirectBillForOrder(orderId: number): Promise<OrderForDirectBill & { draft: DraftDetail }> {
+  const u = await requireAnyRole('biller', 'admin')
+  // Billers open open orders too (owner, 7 Dec 2026): the Bills tab lists them, no picker step first.
+  const out = await openOrderDraft(db, { id: u.id, name: u.name }, Math.floor(Number(orderId)), { allowOpen: true })
+  return { ...out, draft: await loadDraft(db, out.draftId) }
 }
 
 export async function openDirectBillDraft(draftId: number): Promise<DraftDetail> {
@@ -65,9 +81,30 @@ export async function discardDirectBillDraft(draftId: number): Promise<void> {
   await discardDraft(db, await biller(), draftId)
 }
 
-/** Generate a Direct Bill: a master retailer (bill type from it unless chosen), or a walk-in customer. */
+/**
+ * The party's open orders from the last 7 days (owner, 4 Dec 2026: too many orders, or one forgotten):
+ * Direct Billing offers "Bill on ORD-…" so the bill goes on the order, not beside it. 1 query.
+ */
+export async function getOpenOrdersForParty(retailerId: string): Promise<OpenPartyOrder[]> {
+  await biller()
+  return openOrdersForParty(db, String(retailerId ?? ''))
+}
+
+/**
+ * "Bill on ORD-…" opens the order's billing screen (owner, 9 Dec 2026): this Direct Billing draft,
+ * with its boxes, becomes the order's draft (same rules as billing on it). One transaction.
+ */
+export async function moveDirectBillToOrder(draftId: number, orderId: number, retailerId: string): Promise<void> {
+  const u = await biller()
+  await moveDraftToOrder(db, { id: u.id, name: u.name }, Math.floor(Number(draftId)), Math.floor(Number(orderId)), String(retailerId ?? ''))
+}
+
+/**
+ * Generate a Direct Bill: a master retailer (bill type from it unless chosen), or a walk-in customer.
+ * matchOrderId: bill on the party's open order instead (rules in lib/billing/order-match.ts).
+ */
 export async function generateDirectBillFromDraft(
-  draftId: number, header: Partial<DraftHeader>, bill: { taxType?: TaxType; walkIn?: WalkIn; pickerId?: string; rates?: BillRates; overrideCredit?: boolean } = {},
+  draftId: number, header: Partial<DraftHeader>, bill: { taxType?: TaxType; walkIn?: WalkIn; pickerId?: string; helpers?: { pickerId: string; pairs: number }[]; rates?: BillRates; overrideCredit?: boolean; bundles?: number | null; cartons?: number | null; matchOrderId?: number } = {},
 ): Promise<GeneratedBill> {
   const { isAdmin, ...actor } = await biller()
   if (bill.taxType !== undefined && !isTaxType(bill.taxType)) throw new Error('Unknown bill type.')
@@ -89,41 +126,60 @@ export async function generateDirectBillFromDraft(
 export async function billOrder(
   orderId: number,
   scannedQrs: string[],
-  lines: { artNumber: string; mrp: number; qty: number }[],
+  /** disc: the row's own % (the order's article note Disc %, owner 7 Dec 2026); absent = lineDiscPct. */
+  lines: { artNumber: string; mrp: number; qty: number; disc?: number | null }[],
   lineDiscPct: number,
-  opts: { taxType?: TaxType; packed?: { itemId: number; qty: number }[]; rates?: BillRates; pickerId?: string } = {},
-): Promise<StockOutCounts & { skipped: number; billNo: string; taxType: TaxType; totals: BillTotalsPaise }> {
+  /** walkIn: a Cash order (lib/orders/bill-as.ts) billed on the walk-in counter, paid at once, not on the party's ledger. */
+  /** seenStatus: the order's status when the biller opened it (audit BIZ-01): a repeat of a bill just made returns that bill. */
+  opts: { taxType?: TaxType; walkIn?: WalkIn; packed?: { itemId: number; qty: number }[]; rates?: BillRates; pickerId?: string; bundles?: number | null; cartons?: number | null; seenStatus?: string } = {},
+): Promise<StockOutCounts & { skipped: number; billNo: string; taxType: TaxType; totals: BillTotalsPaise; walkIn: boolean }> {
   const actor = await biller()
   if (opts.taxType !== undefined && !isTaxType(opts.taxType)) throw new Error('Unknown bill type.')
   const pct = Number(lineDiscPct)
   if (!Number.isFinite(pct) || pct < 0 || pct > 100) throw new Error('Line discount must be between 0 and 100 %.')
+  const walk = opts.walkIn ? cleanWalkIn(opts.walkIn) : null
   return db.transaction(async (tx) => {
     const o = await billingPartyFor(tx, orderId)
     if (!o) throw new Error('Order not found.')
     if (['cancelled', 'dispatched', 'delivered'].includes(o.status)) throw new Error(`This order is ${o.status}.`)
-    if (!o.retailerId || !o.taxType) throw new Error(notInMasterMessage(o.shopkeeperName))
+    const clean = lines
+      .map((l) => {
+        const d = l.disc == null ? NaN : Number(l.disc)
+        const disc = Number.isFinite(d) && d >= 0 && d <= 100 ? Math.round(d * 100) / 100 : pct
+        return { artNumber: String(l.artNumber ?? '').trim(), mrp: Math.max(0, Math.round(Number(l.mrp) * 100) / 100 || 0), qty: Math.floor(Number(l.qty)), disc }
+      })
+      .filter((l) => l.artNumber && l.qty > 0)
+    // Billed already although the biller opened it unbilled: a repeated request gets the bill it made;
+    // a different bill (someone else billed it) is refused. Nothing is written either way.
+    if (o.status === 'billed' && opts.seenStatus != null && opts.seenStatus !== 'billed') {
+      const prev = await repeatedBill(tx, orderId, { lines: clean, walkIn: !!walk, taxType: walk ? null : (opts.taxType ?? o.taxType) })
+      if (prev) return { scanned: 0, carton: 0, unscanned: 0, unscanned_dispatch: 0, skipped: 0, billNo: prev.billNo, taxType: prev.taxType, totals: prev.totals, walkIn: prev.walkIn }
+    }
+    if (!walk && (!o.retailerId || !o.taxType)) throw new Error(notInMasterMessage(o.shopkeeperName))
     if (opts.packed && !o.isEmergency) throw new Error('Only orders sent straight to billing are billed as scanned.')
     // No picker on the order (nobody claimed it or was assigned): the biller names who picked it
     // (owner, 27 Nov 2026). An order that has a picker keeps it.
     const pickerId = o.pickerId ?? await assertPickerChoice(tx, opts.pickerId)
     if (o.status === 'billed') await cancelSaleBill(tx, actor, orderId, 'billed again')
     // isEmergency is kept: true = billed without the picker (Direct bill icon on Receipts).
-    await tx.update(orders).set({ status: 'billed', billerId: actor.id, pickerId, billedAt: sql`now()`, retailerId: o.retailerId, updatedAt: sql`now()` })
+    // Total bundles + cartons (optional): printed big on the bill for the tempo driver (owner, 4–5 Dec 2026).
+    await tx.update(orders).set({ status: 'billed', billerId: actor.id, pickerId, billedAt: sql`now()`, retailerId: o.retailerId, totalBundles: cleanBundles(opts.bundles), totalCartons: cleanCartons(opts.cartons), updatedAt: sql`now()` })
       .where(and(eq(orders.id, orderId)))
     // Pairs received per order line; what was not received stays marked on the order.
     if (opts.packed?.length) await recordReceivedPairs(tx, actor, orderId, opts.packed)
     await tx.delete(billLines).where(eq(billLines.orderId, orderId))
-    const clean = lines
-      .map((l) => ({ artNumber: String(l.artNumber ?? '').trim(), mrp: Math.max(0, Math.round(Number(l.mrp) * 100) / 100 || 0), qty: Math.floor(Number(l.qty)) }))
-      .filter((l) => l.artNumber && l.qty > 0)
     if (!clean.length) throw new Error('No items on this bill.')
-    await tx.insert(billLines).values(clean.map((l) => ({ orderId, artNumber: l.artNumber, mrp: String(l.mrp), qty: l.qty, lineDiscPct: String(pct) })))
+    await tx.insert(billLines).values(clean.map((l) => ({ orderId, artNumber: l.artNumber, mrp: String(l.mrp), qty: l.qty, lineDiscPct: String(l.disc) })))
     // Official bill number, frozen amounts and the ledger entry; HSN on each line — same transaction.
-    const bill = await freezeSaleBill(tx, actor, { orderId, source: 'invoice', lines: clean, lineDiscPct: pct, party: { retailerId: o.retailerId, taxType: opts.taxType ?? o.taxType }, rates: opts.rates })
-    await applyAdvance(tx, actor, o.retailerId, bill.saleBillId) // the party's advance goes to this bill (owner, 22 Nov 2026)
+    const bill = await freezeSaleBill(tx, actor, {
+      orderId, source: 'invoice', lines: clean, lineDiscPct: pct, rates: opts.rates,
+      party: walk ? { walkIn: walk } : { retailerId: o.retailerId!, taxType: opts.taxType ?? o.taxType! },
+    })
+    // The party's advance goes to this bill (owner, 22 Nov 2026); a walk-in bill is paid at once.
+    if (bill.retailerId) await applyAdvance(tx, actor, bill.retailerId, bill.saleBillId)
     await stampBillLineHsn(tx, orderId)
     const counts = await recordOrderScans(tx, actor, orderId, o.orderNumber, Array.isArray(scannedQrs) ? scannedQrs : [])
-    return { ...counts, billNo: bill.billNo, taxType: bill.taxType, totals: bill.totals }
+    return { ...counts, billNo: bill.billNo, taxType: bill.taxType, totals: bill.totals, walkIn: !!walk }
   })
 }
 
@@ -135,20 +191,19 @@ export async function billOrder(
  */
 export async function cancelBill(orderId: number, reason: string): Promise<{ orderId: number; billNo: string | null }> {
   const u = await requireAnyRole('biller', 'admin')
-  const actor = { id: u.id, name: u.name }
   const why = String(reason ?? '').trim()
   if (why.length < 3) throw new Error('Type why the bill is cancelled.')
-  return db.transaction(async (tx) => {
-    const [o] = await tx.select({ status: orders.status, billNo: orders.billNo }).from(orders).where(eq(orders.id, orderId)).for('update')
-    if (!o) throw new Error('Order not found.')
-    const allowed = u.roles.includes('admin') ? ['billed', 'dispatched', 'delivered'] : ['billed']
-    if (!allowed.includes(o.status)) throw new Error(o.status === 'cancelled' ? 'This bill is already cancelled.' : `Only ${allowed.join(' / ')} bills can be cancelled here (this order is ${o.status}).`)
-    await releaseOrderScans(tx, actor, orderId, `bill cancelled: ${why}`)
-    const sb = await cancelSaleBill(tx, actor, orderId, why)
-    await tx.update(orders).set({ status: 'cancelled', updatedAt: sql`now()` }).where(eq(orders.id, orderId))
-    await audit(tx, { actor, action: 'bill.cancelled', entityType: 'order', entityId: orderId, before: { status: o.status }, after: { status: 'cancelled', billNo: sb?.billNo ?? o.billNo }, reason: why })
-    return { orderId, billNo: sb?.billNo ?? o.billNo }
-  })
+  return db.transaction((tx) => cancelOrderBill(tx, { id: u.id, name: u.name }, orderId, why, u.roles.includes('admin')))
+}
+
+/**
+ * Restore a cancelled bill (owner, 2 Dec 2026; admins only): same number, date and amounts; its boxes
+ * out of stock again (refused if one is on another bill now); money paid against it set against it
+ * again; the order back to the status it had. One transaction, ~13 statements (lib/billing/cancel-bill.ts).
+ */
+export async function restoreBill(orderId: number): Promise<RestoredBill> {
+  const u = await requireAnyRole('admin')
+  return restoreCancelledBill(db, { id: u.id, name: u.name }, Math.floor(Number(orderId)))
 }
 
 /** Edit bill by scanning (owner, 24 Nov 2026): the bill's lines and boxes. 1 query. */
@@ -167,4 +222,19 @@ export async function getBillForEdit(orderId: number): Promise<BillForEdit> {
 export async function saveBillEdit(orderId: number, add: string[], remove: string[]): Promise<EditedBill> {
   const actor = await biller()
   return editBillByScan(db, actor, Number(orderId), { add, remove })
+}
+
+/**
+ * Admin Edit bill on the Direct Billing screen (owner, 1 Dec 2026): the bill, its boxes, its pairs added
+ * by hand and the edit's draft (left open earlier, or new). Admins only. 2–3 queries.
+ */
+export async function openAdminBillEditor(orderId: number): Promise<BillEditOpen> {
+  const u = await requireAnyRole('admin')
+  return openAdminBillEdit(db, { id: u.id, name: u.name }, Math.floor(Number(orderId)))
+}
+
+/** Save an admin edit: everything on the screen, same bill date. Admins only. One transaction, ~22 statements. */
+export async function saveAdminBillEditor(draftId: number, header: Partial<DraftHeader>, input: AdminEditInput): Promise<AdminEditedBill> {
+  const u = await requireAnyRole('admin')
+  return saveAdminBillEdit(db, { id: u.id, name: u.name }, Math.floor(Number(draftId)), header, input)
 }

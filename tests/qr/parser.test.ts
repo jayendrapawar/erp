@@ -87,9 +87,9 @@ test('sample groups: carton and boxes share product details but no common identi
   }
 })
 
-test('EAN-13 values on 2024/2025 labels have valid check digits', () => {
+test('EAN-13 values on 2022–2025 labels have valid check digits', () => {
   const eanSamples = BOX_SAMPLES.filter((s) => s.format !== 'relaxo.box.a1.short')
-  assert.equal(eanSamples.length, 5)
+  assert.equal(eanSamples.length, 9)
   for (const s of eanSamples) {
     const r = parseQr(s.raw)
     assert.ok(r.fields.ean, s.raw)
@@ -118,6 +118,23 @@ test('the R-code is cross-checked against the 4-digit code and is preserved', ()
   assert.equal(mismatch.status, 'parsed', 'a mismatch is a warning, not a rejection')
 })
 
+test('a "C" plant code (SF2115G, 0726C05CA0) parses like an R-code label', () => {
+  const r = parseQr('A1SF2115G-BKWH0008-0726C05CA0-499.50-1203-UXC52-9923065311')
+  assert.equal(r.status, 'parsed')
+  assert.equal(r.formatId, 'relaxo.box.a1.short')
+  assert.equal(r.fields.articleCode?.value, 'SF2115G')
+  assert.equal(r.fields.colourCode?.value, 'BKWH')
+  assert.equal(r.fields.size?.value, '8')
+  assert.equal(r.fields.mrp?.value, 499.5)
+  assert.equal(r.fields.mfgMonth?.value, 7)
+  assert.equal(r.fields.mfgYear?.value, 2026)
+  assert.equal(r.fields.plantCode?.value, '1203')
+  assert.equal(r.fields.serial?.value, '9923065311')
+  assert.equal(r.hasUniqueId, true)
+  assert.deepEqual(r.unknown, [{ position: 'field 2 (R-code)', value: 'C05' }])
+  assert.equal(r.issues.some((i) => i.code === 'plant_mismatch'), false, 'C05 with 1203 is not a mismatch')
+})
+
 test('legacy development test labels parse as partial with no unique id', () => {
   for (const raw of LEGACY_DEV_SAMPLES) {
     const r = parseQr(raw)
@@ -126,6 +143,18 @@ test('legacy development test labels parse as partial with no unique id', () => 
     assert.equal(r.hasUniqueId, false)
     assert.equal(r.dedupeKey, null)
   }
+})
+
+test('an unknown A1 layout that ends in a long serial still gets a duplicate key', () => {
+  const raw = 'A1SX0679G-TBRD0009-0123R05A0M-1099.00-8907639878685-1005-ABC-209559-24012301-000161027373'
+  const r = parseQr(raw)
+  assert.equal(r.formatId, 'relaxo.box.a1.unknown-variant')
+  assert.equal(r.status, 'partial')
+  assert.equal(r.dedupeKey, `box:${raw}`)
+  // Same label scanned again → same key, so the database refuses the second count.
+  assert.equal(parseQr(raw).dedupeKey, r.dedupeKey)
+  // Ending in something that is not a serial: no key (cannot tell boxes apart).
+  assert.equal(parseQr('A1SX0679G-TBRD0009-0123R05A0M-1099.00-1005-ABC-XYZ').dedupeKey, null)
 })
 
 test('malformed and incomplete input is classified, never thrown away', () => {

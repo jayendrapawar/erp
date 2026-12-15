@@ -46,20 +46,98 @@ async function loadBill(db: DbOrTx, saleBillId: number): Promise<NoteBill | null
   }
 }
 
-export interface ReturnBox { id: number; dedupeKey: string; articleCode: string; mrp: number; raw: string }
+export interface ReturnBox {
+  id: number; dedupeKey: string; articleCode: string; mrp: number; raw: string
+  /** The discount % the box was sold at: its bill row's own (item-wise, 2 Dec 2026), else the bill's. */
+  disc: number
+}
 
 /** A scanned box: it must be on this bill and not returned yet. 1 query. */
 export async function checkReturnBox(db: DbOrTx, saleBillId: number, raw: string): Promise<ReturnBox> {
   const read = readBoxLabel(raw)
   if (!read.ok) throw new Error(read.message)
-  const r = (await db.execute<{ id: string; status: string; articleCode: string; mrp: string; billNo: string; creditNoteId: string | null }>(sql`
-    SELECT b.id, b.status, b."articleCode", b.mrp, sb."billNo", b."creditNoteId"
+  const r = (await db.execute<{ id: string; status: string; articleCode: string; mrp: string; billNo: string; creditNoteId: string | null; disc: string }>(sql`
+    SELECT b.id, b.status, b."articleCode", b.mrp, sb."billNo", b."creditNoteId",
+      coalesce((SELECT l."lineDiscPct" FROM bill_lines l WHERE l."orderId" = sb."orderId" AND l.mrp = b.mrp
+                  AND upper(btrim(l."artNumber")) = upper(btrim(b."articleCode")) ORDER BY l.id LIMIT 1), sb."lineDiscPct") AS disc
     FROM sale_bills sb JOIN bill_scans b ON b."orderId" = sb."orderId" AND b."dedupeKey" = ${read.box.dedupeKey}
     WHERE sb.id = ${saleBillId} LIMIT 1`)).rows[0]
   if (!r) throw new Error(`This box (${read.box.articleCode}) is not on this bill.`)
   if (r.status === 'returned') throw new Error('This box was already returned on an earlier credit note.')
   if (r.status !== 'active') throw new Error('This box is no longer on the bill (it was taken off).')
-  return { id: Number(r.id), dedupeKey: read.box.dedupeKey, articleCode: r.articleCode, mrp: Number(r.mrp), raw: read.box.raw }
+  return { id: Number(r.id), dedupeKey: read.box.dedupeKey, articleCode: r.articleCode, mrp: Number(r.mrp), raw: read.box.raw, disc: Number(r.disc) }
+}
+
+// ── Returns tab (owner, 7 Dec 2026) ───────────────────────────────────────────
+// Payments → Returns: the office scans the boxes a party sent back; each box finds its own bill and
+// party (no choosing first). Saving makes one goods-return credit note per bill, in one transaction.
+
+/** A scanned box with the bill it is on: what the Returns screen needs to group and total it. */
+export interface FoundReturnBox extends ReturnBox {
+  colourCode: string | null; sizeLabel: string | null
+  saleBillId: number; billNo: string; billDate: string; retailerId: string; partyName: string
+  taxType: TaxType; lineDiscPct: number; rates: BillRates
+}
+
+/** Find the active bill a scanned box is on. 1 indexed query (bill_scans_active_box); a second one
+ *  only when it is not on a bill, to say why. */
+export async function findReturnBox(db: DbOrTx, raw: string): Promise<FoundReturnBox> {
+  const read = readBoxLabel(raw)
+  if (!read.ok) throw new Error(read.message)
+  const key = read.box.dedupeKey
+  const r = (await db.execute<Record<string, string | null>>(sql`
+    SELECT b.id, b."articleCode", b."colourCode", b."sizeLabel", b.mrp, b."draftId",
+      sb.id AS "saleBillId", sb."billNo", sb."billDate"::text AS "billDate", sb."retailerId", r."partyName",
+      sb."taxType", sb."lineDiscPct", sb."discountPct", sb."cgstPct", sb."sgstPct", sb."igstPct",
+      coalesce((SELECT l."lineDiscPct" FROM bill_lines l WHERE l."orderId" = sb."orderId" AND l.mrp = b.mrp
+                  AND upper(btrim(l."artNumber")) = upper(btrim(b."articleCode")) ORDER BY l.id LIMIT 1), sb."lineDiscPct") AS disc
+    FROM bill_scans b
+    LEFT JOIN sale_bills sb ON sb."orderId" = b."orderId" AND sb.status = 'active'
+    LEFT JOIN retailers r ON r.id = sb."retailerId"
+    WHERE b."dedupeKey" = ${key} AND b.status = 'active'
+    LIMIT 1`)).rows[0]
+  if (!r) {
+    const last = (await db.execute<{ status: string; noteNo: string | null }>(sql`
+      SELECT b.status, n."noteNo" FROM bill_scans b LEFT JOIN credit_notes n ON n.id = b."creditNoteId"
+      WHERE b."dedupeKey" = ${key} ORDER BY b.id DESC LIMIT 1`)).rows[0]
+    if (last?.status === 'returned') throw new Error(`This box (${read.box.articleCode}) was already returned${last.noteNo ? ` on credit note ${last.noteNo}` : ''}.`)
+    throw new Error(`This box (${read.box.articleCode}) is not on any bill. It was never sold, or it was taken off its bill.`)
+  }
+  if (!r.saleBillId) throw new Error(r.draftId ? `This box (${read.box.articleCode}) is on a bill still being made, not saved yet.` : `This box (${read.box.articleCode}) is on an order that is not billed yet.`)
+  if (!r.retailerId) throw new Error(`This box was sold on walk-in bill ${r.billNo}. A walk-in has no party account, so it cannot be returned here.`)
+  return {
+    id: Number(r.id), dedupeKey: key, articleCode: String(r.articleCode ?? read.box.articleCode), mrp: Number(r.mrp), raw: read.box.raw, disc: Number(r.disc),
+    colourCode: r.colourCode, sizeLabel: r.sizeLabel,
+    saleBillId: Number(r.saleBillId), billNo: String(r.billNo), billDate: String(r.billDate), retailerId: r.retailerId, partyName: String(r.partyName ?? ''),
+    taxType: r.taxType as TaxType, lineDiscPct: Number(r.lineDiscPct),
+    rates: { discountPct: Number(r.discountPct), cgstPct: Number(r.cgstPct) || 2.5, sgstPct: Number(r.sgstPct) || 2.5, igstPct: Number(r.igstPct) || 5 },
+  }
+}
+
+export interface ReturnInput {
+  retailerId: string; noteDate: string; reason: string
+  /** One group per bill; clientId makes a retry save once (each note keeps its own). */
+  bills: Array<{ clientId: string; saleBillId: number; boxes: string[] }>
+}
+/** notes: in the order of input.bills. */
+export interface SavedReturn { notes: SavedCreditNote[]; party: PartySummary }
+
+/** Save a return: one goods-return credit note per bill, all or nothing. Call inside one transaction. */
+export async function createReturnNotes(tx: Tx, actor: Actor, raw: unknown): Promise<SavedReturn> {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const bills = Array.isArray(r.bills) ? r.bills as Array<Record<string, unknown>> : []
+  if (!bills.length) throw new Error('Scan the boxes that came back.')
+  if (bills.length > 50) throw new Error('Too many bills in one return. Save it in parts.')
+  const ids = new Set(bills.map((b) => Number(b?.saleBillId)))
+  if (ids.size !== bills.length) throw new Error('A bill is listed twice. Reload the page.')
+  const notes: SavedCreditNote[] = []
+  for (const b of bills) {
+    notes.push(await createCreditNote(tx, actor, {
+      clientId: b?.clientId, retailerId: r.retailerId, noteDate: r.noteDate, kind: 'return', reason: r.reason,
+      saleBillId: b?.saleBillId, boxes: b?.boxes,
+    }))
+  }
+  return { notes, party: notes[notes.length - 1].party }
 }
 
 export interface CreditNoteInput {
@@ -112,7 +190,7 @@ export async function createCreditNote(tx: Tx, actor: Actor, raw: unknown): Prom
   }
 
   let totals: NoteTotals, taxType: TaxType
-  let lines: Array<{ artNumber: string; mrp: number; qty: number }> = []
+  let lines: Array<{ artNumber: string; mrp: number; qty: number; disc: number }> = []
   const boxes: ReturnBox[] = []
   if (kind === 'money') {
     const taxable = Number(r.taxablePaise)
@@ -132,12 +210,12 @@ export async function createCreditNote(tx: Tx, actor: Actor, raw: unknown): Prom
       if (seen.has(b.dedupeKey)) throw new Error('The same box is scanned twice.')
       seen.add(b.dedupeKey); boxes.push(b)
     }
-    const m = new Map<string, { artNumber: string; mrp: number; qty: number }>()
+    const m = new Map<string, { artNumber: string; mrp: number; qty: number; disc: number }>()
     for (const b of boxes) {
-      const k = `${b.articleCode}__${b.mrp.toFixed(2)}`
+      const k = `${b.articleCode}__${b.mrp.toFixed(2)}__${b.disc}`
       const cur = m.get(k)
       if (cur) cur.qty++
-      else m.set(k, { artNumber: b.articleCode, mrp: b.mrp, qty: 1 })
+      else m.set(k, { artNumber: b.articleCode, mrp: b.mrp, qty: 1, disc: b.disc })
     }
     lines = [...m.values()]
     taxType = bill!.taxType
@@ -161,11 +239,11 @@ export async function createCreditNote(tx: Tx, actor: Actor, raw: unknown): Prom
     RETURNING id`)).rows[0].id)
   if (lines.length) {
     await tx.execute(sql`
-      INSERT INTO credit_note_lines ("creditNoteId", "artNumber", mrp, qty, hsn)
-      SELECT ${id}, x.a, x.m, x.q,
+      INSERT INTO credit_note_lines ("creditNoteId", "artNumber", mrp, qty, "lineDiscPct", hsn)
+      SELECT ${id}, x.a, x.m, x.q, x.d,
         (SELECT a.hsn FROM articles a WHERE a.hsn <> '' AND (upper(btrim(a."artCode")) = upper(btrim(x.a)) OR upper(btrim(a."artName")) = upper(btrim(x.a)))
          ORDER BY (upper(btrim(a."artCode")) = upper(btrim(x.a))) DESC, a.active DESC LIMIT 1)
-      FROM json_to_recordset(${J(lines.map((l) => ({ a: l.artNumber, m: l.mrp, q: l.qty })))}::json) AS x(a text, m numeric, q int)`)
+      FROM json_to_recordset(${J(lines.map((l) => ({ a: l.artNumber, m: l.mrp, q: l.qty, d: l.disc })))}::json) AS x(a text, m numeric, q int, d numeric)`)
   }
   // Ledger: one − entry; set against its bill first, then the oldest unpaid bills.
   const entryId = Number((await tx.execute<{ id: string }>(sql`
@@ -271,14 +349,15 @@ export interface CreditNoteRow {
   billNo: string | null; totalPaise: number; totalQty: number; status: string; createdByName: string
 }
 
-/** Credit notes, newest first (up to 300). 1 query. */
-export async function listCreditNotes(db: DbOrTx, q = ''): Promise<CreditNoteRow[]> {
+/** Credit notes, newest first (up to 300); kind 'return' = goods returns only (Returns tab). 1 query. */
+export async function listCreditNotes(db: DbOrTx, q = '', kind: 'money' | 'return' | null = null): Promise<CreditNoteRow[]> {
   const s = String(q).trim().slice(0, 80)
   const like = `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`
   const rows = (await db.execute<Record<string, string>>(sql`
     SELECT n.id, n."noteNo", n."noteDate"::text AS "noteDate", n."retailerId", r."partyName", n.kind, n.reason, sb."billNo", n."totalPaise", n."totalQty", n.status, n."createdByName"
     FROM credit_notes n JOIN retailers r ON r.id = n."retailerId" LEFT JOIN sale_bills sb ON sb.id = n."saleBillId"
-    WHERE (${s} = '' OR r."partyName" ILIKE ${like} OR n."noteNo" ILIKE ${like} OR sb."billNo" ILIKE ${like})
+    WHERE (${kind}::text IS NULL OR n.kind = ${kind})
+      AND (${s} = '' OR r."partyName" ILIKE ${like} OR n."noteNo" ILIKE ${like} OR sb."billNo" ILIKE ${like})
     ORDER BY n."noteDate" DESC, n.id DESC LIMIT 300`)).rows
   return rows.map((r) => ({
     id: Number(r.id), noteNo: r.noteNo, noteDate: r.noteDate, retailerId: r.retailerId, partyName: r.partyName, kind: r.kind as 'money' | 'return',
@@ -291,7 +370,8 @@ export interface CreditNotePrint {
   party: { partyName: string; address: string; gst: string; phone: string }
   bill: { billNo: string; billDate: string } | null
   taxType: TaxType; lineDiscPct: number | null
-  lines: Array<{ artNumber: string; mrp: number; qty: number; hsn: string | null }>
+  /** disc: the % the row was sold at (null on notes made before 2 Dec 2026 = lineDiscPct). */
+  lines: Array<{ artNumber: string; mrp: number; qty: number; hsn: string | null; disc: number | null }>
   totals: NoteTotals
 }
 
@@ -301,7 +381,7 @@ export async function creditNoteForPrint(db: DbOrTx, id: number): Promise<Credit
     SELECT n.id, n."noteNo", n."noteDate"::text AS "noteDate", n.kind, n.reason, n.status, n."taxType", n."lineDiscPct",
       json_build_object('partyName', r."partyName", 'address', concat_ws(', ', nullif(r.address, ''), nullif(r.city, '')), 'gst', coalesce(r.gst, ''), 'phone', coalesce(r.phone, '')) AS party,
       CASE WHEN sb.id IS NULL THEN NULL ELSE json_build_object('billNo', sb."billNo", 'billDate', sb."billDate") END AS bill,
-      coalesce((SELECT json_agg(json_build_object('artNumber', l."artNumber", 'mrp', l.mrp, 'qty', l.qty, 'hsn', l.hsn) ORDER BY l.id) FROM credit_note_lines l WHERE l."creditNoteId" = n.id), '[]') AS lines
+      coalesce((SELECT json_agg(json_build_object('artNumber', l."artNumber", 'mrp', l.mrp, 'qty', l.qty, 'hsn', l.hsn, 'disc', l."lineDiscPct") ORDER BY l.id) FROM credit_note_lines l WHERE l."creditNoteId" = n.id), '[]') AS lines
     FROM credit_notes n JOIN retailers r ON r.id = n."retailerId" LEFT JOIN sale_bills sb ON sb.id = n."saleBillId"
     WHERE n.id = ${id}`)).rows[0]
   if (!r) return null
@@ -310,7 +390,7 @@ export async function creditNoteForPrint(db: DbOrTx, id: number): Promise<Credit
     noteNo: String(r.noteNo), noteDate: String(r.noteDate), kind: r.kind as 'money' | 'return', reason: String(r.reason), status: String(r.status),
     party: r.party as CreditNotePrint['party'], bill: bill ? { billNo: bill.billNo, billDate: String(bill.billDate).slice(0, 10) } : null,
     taxType: r.taxType as TaxType, lineDiscPct: r.lineDiscPct == null ? null : Number(r.lineDiscPct),
-    lines: (r.lines as Array<{ artNumber: string; mrp: string; qty: number; hsn: string | null }>).map((l) => ({ artNumber: l.artNumber, mrp: Number(l.mrp), qty: Number(l.qty), hsn: l.hsn })),
+    lines: (r.lines as Array<{ artNumber: string; mrp: string; qty: number; hsn: string | null; disc: string | null }>).map((l) => ({ artNumber: l.artNumber, mrp: Number(l.mrp), qty: Number(l.qty), hsn: l.hsn, disc: l.disc == null ? null : Number(l.disc) })),
     totals: await noteTotalsOf(db, id),
   }
 }

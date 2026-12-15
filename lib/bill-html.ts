@@ -18,9 +18,12 @@
  */
 
 import { DEFAULT_UPI_QR } from './bill-default-qr'
-import { DEFAULT_BILL_TEMPLATE, normalizeBillTemplate, type BillTemplate } from './bill-template'
+import { openPrintPreview, type PrintPreviewHandle } from './print-preview'
+import { DEFAULT_BILL_TEMPLATE, normalizeBillTemplate, templateForBill, type BillTemplate } from './bill-template'
 import { amountsFromLines, rupees, type BillAmounts } from './billing/bill-amounts'
-import { ratePaise } from './billing/bill-totals'
+import { hasItemDiscounts, lineDiscOf, ratePaise } from './billing/bill-totals'
+import { cleanBundles, cleanCartons, packagesLabel } from './billing/bundles'
+import { billTitle } from './billing/bill-file-name'
 
 // ─── Public interfaces ────────────────────────────────────────────────────────
 
@@ -30,6 +33,8 @@ export interface InvoiceVendor {
   phone?:    string | null
   area?:     string | null
   address?:  string | null
+  /** The party's GSTIN (retailers.gst; owner, 4 Dec 2026). Printed under the party on GST bills. */
+  gstin?:    string | null
 }
 
 export interface InvoiceOrder {
@@ -37,6 +42,10 @@ export interface InvoiceOrder {
   /** Official bill number (migration 0016). Printed instead of the ORD-… order number when set. */
   billNo?:        string | null
   billedAt?:      Date | null
+  /** Total bundles (owner, 4 Dec 2026): printed big at the top of every page for the tempo driver. */
+  bundles?:       number | null
+  /** Cartons (owner, 5 Dec 2026): printed with the bundles as "7B/2K" (7 bundles, 2 cartons). */
+  cartons?:       number | null
 }
 
 /** One line in the financial invoice — artNumber + MRP + qty */
@@ -46,6 +55,8 @@ export interface MrpLine {
   qty:       number
   /** HSN code (printed on the big bill, A4). */
   hsn?:      string | null
+  /** This row's own discount % (item-wise, owner 2 Dec 2026); absent = lineDiscPct. */
+  disc?:     number | null
 }
 
 export type PageSize  = 'A4' | 'A5'
@@ -120,7 +131,10 @@ function css(isA5: boolean): string {
   @media screen { html, body { background: #e9e9e9; } body { padding: 12px 0; } }
   body { font-family: Arial, 'Helvetica Neue', Helvetica, sans-serif; font-size: ${base}px; color: #111; line-height: 1.35;
          -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  @page { size: ${isA5 ? 'A5' : 'A4'} portrait; margin: ${isA5 ? '6mm' : '9mm'}; }
+  /* A5 is printed at the TOP of an A4 sheet (owner, 3 Dec 2026: on A4 paper the A5 page came out in the
+     middle). The printable area is exactly A5's (148×210 mm less 6 mm margins); the rest of the sheet is
+     margin: 87 mm below, 31 mm each side. */
+  @page { size: A4 portrait; margin: ${isA5 ? '6mm 37mm 93mm 37mm' : '9mm'}; }
   .bill { break-after: page; }
   .bill:last-child { break-after: auto; }
   /* On screen the page box has the printed width, so the script measures what will print. */
@@ -149,6 +163,13 @@ function css(isA5: boolean): string {
   .party { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-bottom: 1px solid #ccc; }
   .party-name { font-size: ${base + 1.5}px; font-weight: 800; }
   .party-sub { color: #444; font-size: ${base - 1}px; }
+  /* Total bundles, big for the tempo driver (owner, 4 Dec 2026). Beside the bill heading / Bill No / Date
+     and no taller than them, so the header takes no extra line from the bill. */
+  .head-r { display: flex; align-items: stretch; gap: ${isA5 ? 7 : 10}px; }
+  .bundles { border: 3px solid #111; border-radius: 4px; padding: 0 ${isA5 ? 7 : 10}px; text-align: center; min-width: ${isA5 ? 58 : 74}px;
+             display: flex; flex-direction: column; justify-content: center; }
+  .bundles .bl { font-size: ${base - 3}px; font-weight: 900; letter-spacing: 1.5px; line-height: 1; }
+  .bundles .bn { font-size: ${isA5 ? 24 : 32}px; font-weight: 900; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
   table { width: 100%; border-collapse: collapse; margin-top: 4px; }
   table.lines { table-layout: fixed; } /* same columns on every page, even the totals-only one */
@@ -186,15 +207,36 @@ function css(isA5: boolean): string {
   .sig { text-align: center; font-size: ${base - 2}px; color: #444; min-width: ${isA5 ? 90 : 120}px; }
   .sig .line { border-top: 1px solid #555; margin-bottom: 2px; height: ${isA5 ? 18 : 26}px; }
   .foot { text-align: center; font-size: ${base - 2}px; color: #666; letter-spacing: 1px; text-transform: uppercase; margin-top: 6px; border-top: 1px solid #ddd; padding-top: 3px; }
+  .party-gst { font-size: ${base - 0.5}px; margin-top: 1px; }
+
+  /* Receiving copy (owner, 4 Dec 2026): torn off along the dashed line; the driver keeps it, signed. */
+  /* One strip, the retailer's signature box in the same row, so it costs few bill lines (A5 too). */
+  .rc { margin-top: ${isA5 ? 7 : 10}px; }
+  .rc-cut { border-top: 1.5px dashed #555; text-align: center; height: 0; margin-bottom: ${isA5 ? 6 : 8}px; }
+  .rc-cut span { position: relative; top: -${(base - 2) / 2 + 2}px; background: #fff; padding: 0 6px; font-size: ${base - 2.5}px; color: #444; letter-spacing: 1px; text-transform: uppercase; }
+  .rc-row { display: flex; gap: ${isA5 ? 6 : 12}px; border: 1px solid #999; padding: 2px 0 2px 6px; align-items: stretch; line-height: 1.25; }
+  .rc-row > div { flex: none; }
+  .rc-row .rc-party { flex: 1; min-width: 0; }
+  .rc-party > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* The full party name always prints (owner, 9 Dec 2026): it wraps onto as many lines as it needs, never cut
+     with "…". Two lines fit inside the signature box's height; a longer name makes the strip taller. */
+  .rc-party > .v { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+  .rc-title { font-weight: 900; letter-spacing: ${isA5 ? 0.5 : 1}px; font-size: ${base - 1.5}px; }
+  .rc-shop { font-size: ${base - 3}px; color: #555; font-weight: 600; }
+  .rc-blank { border-bottom: 1px solid #999; min-width: 30px; height: ${base + 2}px; }
+  .rc-row .rc-sig { width: ${isA5 ? 100 : 150}px; min-height: ${isA5 ? 44 : 50}px; margin: -2px 0; border-left: 1px solid #999; padding: 2px 4px;
+                    display: flex; flex-direction: column; justify-content: flex-end;
+                    font-size: ${base - 3.5}px; color: #444; text-align: center; line-height: 1.2; }
 `
 }
 
 // ─── One bill ─────────────────────────────────────────────────────────────────
 
-function billBody(o: BuildInvoiceOptions, t: BillTemplate): string {
-  const isA5 = (o.pageSize ?? t.defaultPageSize) === 'A5'
+function billBody(o: BuildInvoiceOptions, shopT: BillTemplate): string {
+  const isA5 = (o.pageSize ?? shopT.defaultPageSize) === 'A5'
   const lineDiscPct = o.lineDiscPct ?? 30
   const A = o.amounts ?? amountsFromLines(o.lines, lineDiscPct, (o.billType ?? 'city') === 'outside' ? 'inter_state' : 'intra_state')
+  const t = templateForBill(shopT, A) // Sai bills print the Sai name
   const billType: BillType = A.taxType === 'inter_state' ? 'outside' : 'city'
   const untaxed = A.taxType === 'untaxed'
   const net = rupees(A.grandTotalPaise)
@@ -204,20 +246,29 @@ function billBody(o: BuildInvoiceOptions, t: BillTemplate): string {
   const p2 = (n: number) => String(n).padStart(2, '0')
   const billNo  = o.order.billNo || o.order.orderNumber || `${String(refDate.getFullYear()).slice(2)}${p2(refDate.getMonth() + 1)}${p2(refDate.getDate())}${p2(refDate.getHours())}${p2(refDate.getMinutes())}${p2(refDate.getSeconds())}`
   const dateStr = `${p2(refDate.getDate())}/${p2(refDate.getMonth() + 1)}/${refDate.getFullYear()}`
+  const bundles = cleanBundles(o.order.bundles)
+  const cartons = cleanCartons(o.order.cartons)
+  // Bundles only: "BUNDLES 7" as before. With cartons: "PACKAGES 7B/2K" (or "2K" for cartons only).
+  const packages = cartons ? packagesLabel(bundles, cartons) : bundles ? String(bundles) : ''
+  const packagesTitle = cartons ? 'PACKAGES' : 'BUNDLES'
 
   const v = o.vendor
   const shopLine = [t.address, t.gstin && `GSTIN ${t.gstin}`, t.phone && `Ph ${t.phone}`, t.email].filter(Boolean).map(esc).join(' · ')
 
-  // Lines grouped by article: the article name once per group.
+  // Lines grouped by article; the article name on every row, also the rows of the same article at
+  // another MRP (owner, 14 Dec 2026).
   const groups = new Map<string, MrpLine[]>()
   for (const l of o.lines) groups.set(l.artNumber, [...(groups.get(l.artNumber) ?? []), l])
   let n = 0
+  // Rows at different discounts (item-wise, owner 2 Dec 2026): a Disc % column shows each row's.
+  const itemDisc = hasItemDiscounts(o.lines, lineDiscPct)
   const rows = [...groups].map(([art, ls]) => ls.map((l, i) => {
     n++
-    const rate = ratePaise(l.mrp, lineDiscPct) / 100 // exactly the rate the totals use
+    const d = lineDiscOf(l, lineDiscPct)
+    const rate = ratePaise(l.mrp, d) / 100 // exactly the rate the totals use
     return `<tr data-art="${esc(art)}"${i === 0 && n > 1 ? ' class="group"' : ''}>
-      <td class="c">${n}</td><td class="art">${i === 0 ? esc(art) : ''}</td>${isA5 ? '' : `<td class="hsn">${esc(l.hsn ?? '')}</td>`}
-      <td class="n">${l.mrp > 0 ? fmt(l.mrp) : '—'}</td><td class="qty">${l.qty}</td>
+      <td class="c">${n}</td><td class="art">${esc(art)}</td>${isA5 ? '' : `<td class="hsn">${esc(l.hsn ?? '')}</td>`}
+      <td class="n">${l.mrp > 0 ? fmt(l.mrp) : '—'}</td>${itemDisc ? `<td class="c">${pctTxt(d)}%</td>` : ''}<td class="qty">${l.qty}</td>
       <td class="n">${fmt(rate)}</td><td class="n">${fmt(rate * l.qty)}</td></tr>`
   }).join('')).join('')
 
@@ -235,28 +286,49 @@ function billBody(o: BuildInvoiceOptions, t: BillTemplate): string {
       ${t.showQr ? `<div class="qr"><img src="${qrSrc}" alt="UPI QR" />Scan to pay</div>` : ''}
     </div>` : ''
 
+  // The party's GSTIN: GST bills only (a bill without GST does not carry GST numbers, like the shop's).
+  const partyGstin = untaxed ? '' : (v.gstin ?? '').trim().toUpperCase()
+  const partyName = `${A.walkIn ? '' : 'M/s. '}${esc(v.name)}`
+  // Receiving copy (owner, 4 Dec 2026, as on the old ERP bill): torn off at the dashed line, signed by the
+  // retailer, kept by the tempo driver. Not on walk-in bills (goods taken at the counter).
+  const receivingCopy = t.showReceivingCopy && !A.walkIn ? `<div class="rc">
+      <div class="rc-cut"><span>✂ Tear here · Receiving copy</span></div>
+      <div class="rc-row">
+        <div><div class="rc-title">RECEIVING COPY</div><div class="rc-shop">${esc(t.shopName)}</div></div>
+        <div><div class="k">Bill No</div><div class="v">${esc(billNo)}</div></div>
+        <div><div class="k">Date</div><div class="v">${dateStr}</div></div>
+        <div class="rc-party"><div class="k">Party</div><div class="v">${partyName}</div>${v.area ? `<div class="party-sub">${esc(v.area)}</div>` : ''}</div>
+        <div><div class="k">Pairs</div><div class="v">${A.totalQty}</div></div>
+        <div><div class="k">${cartons ? 'Packages' : 'Bundles'}</div>${packages ? `<div class="v">${packages}</div>` : '<div class="rc-blank"></div>'}</div>
+        <div style="text-align:right"><div class="k">Amount</div><div class="v">₹${fmt(net)}</div></div>
+        <div class="rc-sig">Goods received in good condition<br/>Name, signature &amp; stamp</div>
+      </div>
+    </div>` : ''
+
   return `<section class="bill" data-ph="${isA5 ? PAGE_H_MM.A5 : PAGE_H_MM.A4}">
   <div class="bill-top">
   ${t.tagline ? `<div class="tag">${esc(t.tagline)}</div>` : ''}
   <div class="head">
     <div><div class="shop">${esc(t.shopName)}</div><div class="shop-sub">${shopLine}</div></div>
-    <div class="doc"><div class="doc-title">${untaxed ? esc(t.untaxedHeading) : 'TAX INVOICE'}</div>
+    <div class="head-r"><div class="doc"><div class="doc-title">${untaxed ? esc(t.untaxedHeading) : 'TAX INVOICE'}</div>
       ${A.taxType === 'inter_state' ? '<div class="doc-badge">OUTSIDE CITY</div>' : ''}
       <div><span class="k">Bill No </span><span class="v">${esc(billNo)}</span><span class="pg"></span></div>
-      <div><span class="k">Date </span><span class="v">${dateStr}</span></div></div>
+      <div><span class="k">Date </span><span class="v">${dateStr}</span></div></div>${packages ? `
+      <div class="bundles"><div class="bl">${packagesTitle}</div><div class="bn">${packages}</div></div>` : ''}</div>
   </div>
   <div class="party">
     <div><div class="k">Bill to</div>
       <div class="party-name">${A.walkIn ? '' : 'M/s. '}${esc(v.name)}${t.showHindiName && v.nameHindi ? ` (${esc(v.nameHindi)})` : ''}</div>
-      <div class="party-sub">${[v.phone, v.area, v.address].filter(Boolean).map(esc).join(' · ') || '&nbsp;'}</div></div>
-    <div style="text-align:right"><div class="k">Pairs</div><div class="party-name">${A.totalQty}</div></div>
+      <div class="party-sub">${[v.phone, v.area, v.address].filter(Boolean).map(esc).join(' · ') || '&nbsp;'}</div>${partyGstin ? `
+      <div class="party-gst"><span class="k">GSTIN </span><span class="v">${esc(partyGstin)}</span></div>` : ''}</div>
+    <div style="text-align:right"><div class="k">Bill No</div><div class="party-name">${esc(billNo)}</div></div>
   </div>
   </div>
   <table class="lines">
     <thead><tr><th class="c" style="width:${isA5 ? 22 : 30}px">#</th><th style="text-align:left">Article</th>${isA5 ? '' : '<th style="text-align:left;width:62px">HSN</th>'}
-      <th class="n" style="width:${isA5 ? 62 : 80}px">MRP ₹</th><th class="c" style="width:${isA5 ? 34 : 44}px">Qty</th><th class="n" style="width:${isA5 ? 66 : 84}px">Rate ₹</th><th class="n" style="width:${isA5 ? 74 : 96}px">Amount ₹</th></tr></thead>
+      <th class="n" style="width:${isA5 ? 62 : 80}px">MRP ₹</th>${itemDisc ? `<th class="c" style="width:${isA5 ? 38 : 50}px">Disc</th>` : ''}<th class="c" style="width:${isA5 ? 34 : 44}px">Qty</th><th class="n" style="width:${isA5 ? 66 : 84}px">Rate ₹</th><th class="n" style="width:${isA5 ? 74 : 96}px">Amount ₹</th></tr></thead>
     <tbody>${rows}</tbody>
-    <tfoot><tr><td></td><td>Total</td>${isA5 ? '' : '<td></td>'}<td></td><td class="c">${A.totalQty}</td><td class="n">Disc ${lineDiscPct}%</td><td class="n">${fmt(rupees(A.grossPaise))}</td></tr></tfoot>
+    <tfoot><tr><td></td><td>Total</td>${isA5 ? '' : '<td></td>'}<td></td>${itemDisc ? '<td></td>' : ''}<td class="c">${A.totalQty}</td><td class="n">${itemDisc ? '' : `Disc ${lineDiscPct}%`}</td><td class="n">${fmt(rupees(A.grossPaise))}</td></tr></tfoot>
   </table>
   <div class="end">
     <div class="grid">
@@ -279,6 +351,7 @@ function billBody(o: BuildInvoiceOptions, t: BillTemplate): string {
       <div class="sig"><div class="line"></div>For ${esc(t.shopName)}</div>
     </div>
     ${t.footer ? `<div class="foot">${esc(t.footer)}</div>` : ''}
+    ${receivingCopy}
   </div>
 </section>`
 }
@@ -333,7 +406,7 @@ for(var b=0;b<bills.length;b++){(function(bill){
 export function buildInvoiceHtml(o: BuildInvoiceOptions): string {
   const t = normalizeBillTemplate(o.template ?? DEFAULT_BILL_TEMPLATE)
   const isA5 = (o.pageSize ?? t.defaultPageSize) === 'A5'
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Bill ${esc(o.order.orderNumber)} — ${esc(o.vendor.name)}</title>
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(billsTitle([o]))}</title>
 <style>${css(isA5)}</style></head><body>${billBody(o, t)}<script>${PAGINATE_JS}</script></body></html>`
 }
 
@@ -359,27 +432,20 @@ export async function transliterateToHindi(name: string): Promise<string | null>
 }
 
 /**
- * Open the print window straight away, inside the click (browsers block windows opened after a wait,
- * e.g. after loading bill lines or Hindi names). Null when pop-ups are blocked; the user is told.
+ * The print page's title: the party name and bill no., "Om Shoes - Bill S117" (owner, 15 Dec 2026).
+ * Chrome's "Save as PDF" names the file from it (components/print-preview-host.tsx, bill-preview-dialog.tsx).
  */
-export function openPrintWindow(): Window | null {
-  const win = window.open('', '_blank', 'width=860,height=1000')
-  if (!win) {
-    window.alert('The bill window was blocked. Allow pop-ups for this site (icon at the right of the address bar), then press Print again.')
-    return null
-  }
-  win.document.write('<p style="font-family:system-ui,sans-serif;padding:24px;color:#444">Preparing the bill…</p>')
-  return win
-}
+export const billsTitle = (bills: Array<{ vendor: { name: string }; order: { orderNumber: string; billNo?: string | null } }>) =>
+  billTitle(bills.map(b => ({ no: b.order.billNo || b.order.orderNumber, party: b.vendor.name })))
 
 /**
- * Print one or more bills in one window. Pass `win` from openPrintWindow() when the caller has to
- * wait for something first; otherwise the window is opened here, before any waiting.
+ * Show one or more bills in the print preview (lib/print-preview.ts) and print from there (3 Dec
+ * 2026; before: a pop-up window that printed itself). Pass `preview` when the caller opened it
+ * before waiting for something (the bill lines); otherwise it is opened here.
  */
-export async function printInvoices(bills: Array<BuildInvoiceOptions>, config?: PrintConfig, template?: BillTemplate, win: Window | null = null) {
-  if (bills.length === 0) { win?.close(); return }
-  const target = win ?? openPrintWindow()
-  if (!target) return
+export async function printInvoices(bills: Array<BuildInvoiceOptions>, config?: PrintConfig, template?: BillTemplate, preview: PrintPreviewHandle | null = null) {
+  if (bills.length === 0) { preview?.close(); return }
+  const target = preview ?? openPrintPreview(billsTitle(bills))
   const t = normalizeBillTemplate(template ?? DEFAULT_BILL_TEMPLATE)
   const hindi = new Map<string, string | null>()
   if (t.showHindiName) {
@@ -392,14 +458,8 @@ export async function printInvoices(bills: Array<BuildInvoiceOptions>, config?: 
     ...b, template: t, pageSize, billType: config?.billType ?? b.billType ?? 'city',
     vendor: { ...b.vendor, nameHindi: b.vendor.nameHindi ?? hindi.get(b.vendor.name) ?? null },
   }, t)).join('\n')
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${bills.length === 1 ? `Bill ${esc(bills[0].order.orderNumber)}` : `Bills (${bills.length})`}</title>
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(billsTitle(bills))}</title>
 <style>${css(pageSize === 'A5')}</style></head><body>${body}<script>${PAGINATE_JS}</script></body></html>`
-  if (target.closed) return
-  target.document.open()
-  target.document.write(html)
-  target.document.close()
-  target.focus()
-  // The page script lays the bill out into pages as it loads; print once that is done. (Waiting for
-  // "load" set after close() can miss the event, and then the print dialog never opened.)
-  setTimeout(() => { if (!target.closed) target.print() }, 400)
+  // The page script lays the bill out into pages as it loads; the preview enables Print after that.
+  target.show(html)
 }

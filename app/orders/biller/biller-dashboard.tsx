@@ -1,18 +1,23 @@
 'use client'
 
-import { playAlreadyScanned, playScanOk } from '@/lib/scan-sound'
+import { playAlreadyScanned, playScanOk, playWrongColour, playWrongPair } from '@/lib/scan-sound'
 import { useState, useTransition, useRef, useCallback, useEffect } from 'react'
 import jsQR from 'jsqr'
 import { StatusPill, fmt, PageHeader, StatCard } from '../_components/shared'
-import { getOrderWithItems, getBillLines, getBillsForPrint } from '@/app/actions/orders'
+import { getOrderForScan, getOrderWithItems, getBillLines, getBillsForPrint } from '@/app/actions/orders'
 import { billOrder, cancelBill } from '@/app/actions/billing'
 import { PageNav } from '@/components/page-nav'
 import { parseQr, isValidWarehouseQr, normalizeQr } from '@/lib/qr-parser'
+import { ArticleNoteChip } from '@/components/orders/article-note'
+import { cartonWarning, cleanArticleNotes, formatPct, mrpWarning, noteDiscFor, noteFor, type ArticleNotes } from '@/lib/orders/article-notes'
 import { SCAN_INTERVAL_MS } from '@/components/scanner/constants'
 import { articlesMatch } from '@/lib/billing-verification'
-import { openPrintWindow, printInvoices, type MrpLine, type PageSize, type PrintConfig } from '@/lib/bill-html'
+import { billsTitle, printInvoices, type MrpLine, type PageSize, type PrintConfig } from '@/lib/bill-html'
+import { openPrintPreview } from '@/lib/print-preview'
 import { BillPreviewDialog } from '@/components/bill-preview-dialog'
 import { BillMailDialog } from '@/components/bill-mail-dialog'
+import { BillWhatsAppDialog, downloadBillPdf } from '@/components/bill-whatsapp-dialog'
+import { Download, MessageCircle } from 'lucide-react'
 import { getBillTemplate } from '@/app/actions/bill-template'
 import type { BillTemplate } from '@/lib/bill-template'
 import { BillingScannerPage, type BillingVendor } from '@/components/billing-scanner-page'
@@ -23,19 +28,24 @@ import { DialogKeys } from '@/components/dialog-keys'
 import { EditBillDialog } from '@/components/billing/edit-bill-dialog'
 import { BillDetailCard, PaidBadge } from '@/components/bill-detail-card'
 import { BillTypeChoice } from '@/components/bill-type-choice'
-import { DEFAULT_BILL_RATES, computeBillTotals, ratesBp, type TaxType } from '@/lib/billing/bill-totals'
+import { BillAsBadge } from '@/components/bill-as-choice'
+import { billStartFor, type BillAs } from '@/lib/orders/bill-as'
+import { DEFAULT_BILL_RATES, computeBillTotals, ratesBp, toBp, type TaxType } from '@/lib/billing/bill-totals'
 import { BillRatesFields, resolveRates, type RateEdits } from '@/components/bill-rates-fields'
 import { templateRates } from '@/lib/bill-template'
 import { amountsFromLines, formatRs, type BillAmounts } from '@/lib/billing/bill-amounts'
+import { MAX_BUNDLES, MAX_CARTONS, cleanBundles, cleanCartons } from '@/lib/billing/bundles'
+import { useUrlScreen } from '@/lib/use-url-screen'
 
-// Two tabs (owner, 23 Nov 2026): Bills (orders to bill, incl. orders the admin sent straight to
-// billing) and Receipts. A bill without an order opens from the Direct bill button in the corner
+// Two tabs (owner, 23 Nov 2026): Bills (orders to bill: every open order since the Picker tab went,
+// 7 Dec 2026, plus orders the admin sent straight to billing) and Receipts. A bill without an order opens from the Direct bill button in the corner
 // (view 'emergency', kept mounted so its scans survive switching back and forth).
 const BILLER_TABS: { value: BillerTab; label: string }[] = [
   { value: 'verify', label: 'Bills' }, { value: 'generated', label: 'Receipts' },
 ]
 
 type BillerTab = 'verify' | 'emergency' | 'generated'
+const BILLER_VIEWS: readonly BillerTab[] = ['verify', 'emergency', 'generated']
 
 interface BillerOrder {
   id: number
@@ -46,6 +56,11 @@ interface BillerOrder {
   shopkeeperPhone: string | null
   shopkeeperAddress: string | null
   status: string
+  /** When the salesman placed it (open orders show it). */
+  orderedAt?: Date | null
+  /** The order note and who ordered it (Bills list, like the Orders list). */
+  notes?: string | null
+  salesmanName?: string | null
   packedAt: Date | null
   billedAt: Date | null
   billerId: string | null
@@ -57,6 +72,8 @@ interface BillerOrder {
   billedPairs?: number | null
   /** The retailer's bill type (the bill's default; getBillerQueue). */
   taxType?: TaxType | null
+  /** Shayona / Sai / Cash (lib/orders/bill-as.ts): the bill opens as that. */
+  billAs?: BillAs
   /** Saved bill total and what is still unpaid on it (getBillerQueue; payments). */
   billTotalPaise?: number | null
   unpaidPaise?: number | null
@@ -70,6 +87,11 @@ interface Props {
   articles?: string[]
   /** Direct bill: who picked the goods (pickers and admins). */
   pickers?: { id: string; name: string | null }[]
+  /**
+   * Admin's Orders hub (owner, 1 Dec 2026): Edit bill opens the Direct Billing screen with the bill on it
+   * (everything can change). Billers keep the scan on / off dialog.
+   */
+  adminEdit?: boolean
 }
 
 interface DetailItem {
@@ -79,6 +101,8 @@ interface DetailItem {
   sizeNumber: string | null
   /** Exact article code when the order saved it (one name can cover several codes with the same sizes). */
   artCode?: string | null
+  /** Colour code from the article master (scan window only; none = any colour is taken). */
+  colourCode?: string | null
   quantityOrdered: number
   quantityPacked: number
   status: string
@@ -89,7 +113,7 @@ function itemKey(artNumber: string, sizeNumber: string | null, artCode?: string 
   return `${artNumber}|${sizeNumber ?? ''}|${(artCode ?? '').toUpperCase()}`
 }
 
-export function BillerDashboard({ orders: initialOrders, currentBillerId = '', embedded, vendors = [], articles = [], pickers = [] }: Props) {
+export function BillerDashboard({ orders: initialOrders, currentBillerId = '', embedded, vendors = [], articles = [], pickers = [], adminEdit = false }: Props) {
   const [orders, setOrders] = useState(initialOrders)
   const [isPending, startTransition] = useTransition()
   const [activeId, setActiveId] = useState<number | null>(null)
@@ -101,6 +125,8 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
   const verifyListRef = useRef<HTMLDivElement>(null)
   const receiptsListRef = useRef<HTMLDivElement>(null)
   const switchTab = (tab: string) => { setActiveTab(tab as BillerTab); setPrintSelectedIds(new Set()) }
+  // The open view stays in the address (?biller=generated): a reload keeps Receipts / Direct bill.
+  useUrlScreen('biller', activeTab, switchTab, BILLER_VIEWS, 'verify')
   useTabKeys(BILLER_TABS, switchTab, { nested: embedded, within: rootRef, group: 'Biller tabs' })
   useShortcut([], () => switchTab('emergency'), { label: 'Direct bill', group: 'Biller', action: true, within: rootRef })
   useListKeys(verifyListRef, { label: 'Invoices list' })
@@ -111,6 +137,11 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
   const [previewOrder, setPreviewOrder] = useState<BillerOrder | null>(null)
   // Receipts → Mail: the bills being emailed (PDF from the shop's Gmail)
   const [mailOrderIds, setMailOrderIds] = useState<number[] | null>(null)
+  // Receipts → WhatsApp / PDF (owner, 14 Dec 2026)
+  const [waOrderIds, setWaOrderIds] = useState<number[] | null>(null)
+  const [pdfBusy, setPdfBusy] = useState(false)
+  // Receipts search (owner, 2 Dec 2026): party, bill no, order no or phone. Filters the loaded list — no query.
+  const [receiptSearch, setReceiptSearch] = useState('')
   useEffect(() => { getBillTemplate().then((t) => { setBillTemplate(t); setPrintConfig(c => ({ ...c, pageSize: t.defaultPageSize })) }).catch(() => {}) }, [])
 
   // ── Print Bills state ────────────────────────────────────────────────────────
@@ -130,7 +161,11 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
   // Detail panel state
   const [detailOrder, setDetailOrder] = useState<BillerOrder | null>(null)
   const [editBillOrder, setEditBillOrder] = useState<BillerOrder | null>(null)
+  // Admin: the bill open on the Direct Billing screen for editing.
+  const [adminEditOrder, setAdminEditOrder] = useState<BillerOrder | null>(null)
+  const startEditBill = (o: BillerOrder) => (adminEdit ? setAdminEditOrder(o) : setEditBillOrder(o))
   const [detailItems, setDetailItems] = useState<DetailItem[]>([])
+  const [detailNotes, setDetailNotes] = useState<ArticleNotes>({})
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
   // DB-fetched bill lines for detail panel (fallback when mrpLinesMap has no entry)
@@ -140,15 +175,43 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
 
   // ── Scanner modal ────────────────────────────────────────────────────────────
   const [scanOrder, setScanOrder] = useState<BillerOrder | null>(null)
+  // A Direct bill sent by an admin (isEmergency): billed on the Direct Billing screen, as ⚡ on the
+  // Orders list does (owner, 27 Nov 2026: the old scan window was the old version).
+  const [directOrder, setDirectOrder] = useState<BillerOrder | null>(null)
+  // Bills list search (owner, 7 Dec 2026: every open order is listed now): shop or order number.
+  const [billSearch, setBillSearch] = useState('')
+  // Open orders (pending / assigned; no Picker tab since 7 Dec 2026) are billed there too: scan the
+  // boxes against the order, choose who picked it. Only an order a picker packed uses the old scanner.
+  const openOrder = (o: BillerOrder) => (o.isEmergency || o.status !== 'packed' ? setDirectOrder(o) : openScanner(o))
   // Bill type of the bill being made (owner, 23 Nov 2026): starts from the retailer, changeable here.
   const [billType, setBillType] = useState<TaxType>('intra_state')
   // Bill discount / GST typed on this bill (owner, 24 Nov 2026); empty = the Master defaults.
   const [rateEdits, setRateEdits] = useState<RateEdits>({})
-  useEffect(() => { if (scanOrder) { setBillType(scanOrder.taxType ?? 'intra_state'); setRateEdits({}); setBillPicker('') } }, [scanOrder?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Cash order (owner, 10 Dec 2026; lib/orders/bill-as.ts): billed as walk-in — paid now, not on the party ledger.
+  const [billWalk, setBillWalk] = useState(false)
+  const [walkPaid, setWalkPaid] = useState<'cash' | 'upi'>('cash')
+  const [walkDisc, setWalkDisc] = useState('0')
+  const walkDiscNum = walkDisc.trim() === '' ? 0 : Number(walkDisc)
+  const walkDiscOk = Number.isFinite(walkDiscNum) && walkDiscNum >= 0 && walkDiscNum <= 100
+  useEffect(() => {
+    if (!scanOrder) return
+    // The bill opens as the order is marked: Shayona = the party's GST type, Sai = without GST, Cash = walk-in.
+    const start = billStartFor(scanOrder.billAs, scanOrder.taxType)
+    setBillType(start.taxType); setBillWalk(start.walkIn); setWalkPaid('cash'); setWalkDisc('0')
+    setRateEdits({}); setBillPicker(''); setBillBundles(''); setBillCartons('')
+  }, [scanOrder?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   // No picker on the order: the biller chooses who picked it before saving (owner, 27 Nov 2026).
   const [billPicker, setBillPicker] = useState('')
+  // Total bundles (optional), printed big on the bill for the tempo driver (owner, 4 Dec 2026).
+  const [billBundles, setBillBundles] = useState('')
+  // Cartons next to the bundles (owner, 5 Dec 2026): printed as "7B/2K".
+  const [billCartons, setBillCartons] = useState('')
   const needsBillPicker = !!scanOrder && !scanOrder.pickerId
   const [scanItems, setScanItems] = useState<DetailItem[]>([])
+  // The order's article notes (owner, 3 Dec 2026): "MRP 499 only" → a box of another MRP is warned about.
+  const [scanNotes, setScanNotes] = useState<ArticleNotes>({})
+  const scanNotesRef = useRef<ArticleNotes>({})
+  useEffect(() => { scanNotesRef.current = scanNotes }, [scanNotes])
   // scannedMap: itemKey → scanned count
   const [scannedMap, setScannedMap] = useState<Record<string, number>>({})
   const [scannedQrs, setScannedQrs] = useState<string[]>([])
@@ -226,7 +289,8 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
         const parsed = JSON.parse(savedDetailOrder)
         setDetailOrder(parsed)
         setDetailLoading(true)
-        getOrderWithItems(parsed.id).then(({ items }) => {
+        getOrderWithItems(parsed.id).then(({ order, items }) => {
+          setDetailNotes(cleanArticleNotes(order.articleNotes))
           setDetailItems(items as DetailItem[])
         }).catch(() => {}).finally(() => setDetailLoading(false))
       }
@@ -238,6 +302,9 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
 
         const savedScanItems = localStorage.getItem('biller_scanItems')
         if (savedScanItems) setScanItems(JSON.parse(savedScanItems))
+
+        const savedScanNotes = localStorage.getItem('biller_scanNotes')
+        if (savedScanNotes) setScanNotes(cleanArticleNotes(JSON.parse(savedScanNotes)))
 
         const savedScannedMap = localStorage.getItem('biller_scannedMap')
         if (savedScannedMap) setScannedMap(JSON.parse(savedScannedMap))
@@ -286,6 +353,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     if (scanOrder) {
       localStorage.setItem('biller_scanOrder', JSON.stringify(scanOrder))
       localStorage.setItem('biller_scanItems', JSON.stringify(scanItems))
+      localStorage.setItem('biller_scanNotes', JSON.stringify(scanNotes))
       localStorage.setItem('biller_scannedMap', JSON.stringify(scannedMap))
       localStorage.setItem('biller_scannedQrs', JSON.stringify(scannedQrs))
       localStorage.setItem('biller_manualEntries', JSON.stringify(manualEntries))
@@ -304,6 +372,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     } else {
       localStorage.removeItem('biller_scanOrder')
       localStorage.removeItem('biller_scanItems')
+      localStorage.removeItem('biller_scanNotes')
       localStorage.removeItem('biller_scannedMap')
       localStorage.removeItem('biller_scannedQrs')
       localStorage.removeItem('biller_manualEntries')
@@ -312,7 +381,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
       localStorage.removeItem('biller_showDevTracking')
       localStorage.removeItem('biller_lastScannedMsg')
     }
-  }, [scanOrder, scanItems, scannedMap, scannedQrs, manualEntries, scanHistory, expandedArticle, showDevTracking, lastScannedMsg])
+  }, [scanOrder, scanItems, scanNotes, scannedMap, scannedQrs, manualEntries, scanHistory, expandedArticle, showDevTracking, lastScannedMsg])
 
   useEffect(() => {
     localStorage.setItem('biller_mrpLinesMap', JSON.stringify(mrpLinesMap))
@@ -333,12 +402,14 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
   const scanDirect = !!scanOrder?.isEmergency
   const scanDirectRef = useRef(false)
   useEffect(() => { scanDirectRef.current = scanDirect }, [scanDirect])
-  function addExtraScan(raw: string, art: string, size: string, why: string) {
+  function addExtraScan(raw: string, art: string, size: string, why: string, wrongColour = false) {
     setScannedQrs(prev => [...prev, raw])
     // key "extra:…": Undo removes the box without touching the per-line counts.
     setScanHistory(prev => [...prev, { type: 'qr', key: `extra:${art}|${size}`, raw, label: `${art} / SZ(${size}) — extra` }])
-    playScanOk()
-    showMsg('warn', `${art} Sz ${size} — ${why}; billed as an extra`)
+    // Billed, but not what was ordered: its own sound (owner, 5 Dec 2026).
+    if (wrongColour) playWrongColour(); else playWrongPair()
+    const mrpWarn = mrpWarning(scanNotesRef.current, scanItemsRef.current, art, parseQr(raw).mrp)
+    showMsg('warn', `${art} Sz ${size} — ${why}; billed as an extra${mrpWarn ? ` · ${mrpWarn}` : ''}`)
   }
 
   /** Order vs scanned for a Direct bill: pairs received per order line, short lines, extra boxes. */
@@ -382,14 +453,9 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     const art    = parsed.articleCode.toUpperCase()
     const size   = String(parsed.size).toUpperCase()
 
-    // TODO: Add color code validation once color codes are stored on order items.
-    // Currently colorNumber on DetailItem is not reliably populated, so we only
-    // validate article + size. The fix below ensures that when multiple items share
-    // the same article + size (e.g. one in-stock and one OOS variant), we always
-    // prefer the item that still has scan capacity rather than blindly taking the
-    // first match (which could be the OOS variant, causing false "not in order" alerts).
-
-    // Collect all candidates matching article + size
+    // Collect all candidates matching article + size (colour is checked below). When several lines
+    // share article + size (e.g. one in-stock and one OOS variant), capacity is pooled across them
+    // rather than taking the first match (which could be the OOS one: a false "not in order").
     const candidates = scanItemsRef.current.filter(i => {
       const iArt  = i.artNumber.toUpperCase()
       const iSize = (i.sizeNumber ?? '').toUpperCase()
@@ -405,6 +471,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
         return
       }
       showMsg('warn', `${art} Sz ${size} — Not in this order` + devSuffix)
+      playWrongPair()
       return
     }
 
@@ -421,15 +488,23 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
       return
     }
 
-    // TODO: Add color code validation once color codes are stored on order items.
-    // When colorNumber is reliably populated, narrow candidates by color here so
-    // each color slot is verified independently.
+    // Colour (owner, 5 Dec 2026): a line whose colour has a code in the article master takes only
+    // boxes of that colour (a BLACK WHITE box is not a WHITE BLACK pair). A line whose colour has no
+    // code yet takes any colour, as before. Wrong colour has its own sound.
+    const codeOf = (s: string | null | undefined) => (s ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+    if (!candidates.some(i => !i.colourCode || codeOf(i.colourCode) === codeOf(parsed.colorCode))) {
+      const wanted = [...new Set(candidates.map(i => (i.colorNumber || i.colourCode || '').toUpperCase()))].filter(Boolean).join(', ') || 'another colour'
+      const why = `Colour change: ordered ${wanted}, this box is ${parsed.colorCode.toUpperCase() || 'no colour'}`
+      if (scanDirectRef.current) { addExtraScan(raw, art, size, why, true); return }
+      showMsg('warn', `${art} Sz ${size} — ${why}` + devSuffix)
+      playWrongColour()
+      return
+    }
 
-    // Without color validation, all same-article+size candidates share the same
-    // itemKey (artNumber|sizeNumber), so scannedMap[key] is already a pooled
-    // counter for all of them. Compute total packed capacity across the pool so
-    // that e.g. FL02 RED sz:7 (packed=1) + FL02 GREY sz:7 (packed=1) allows 2
-    // scans total — color is irrelevant until color validation is added.
+    // The count stays per article + size: all same-article+size candidates share one
+    // itemKey (artNumber|sizeNumber), so scannedMap[key] is a pooled counter for all of
+    // them. Total packed capacity is across the pool, so e.g. FL02 RED sz:7 (packed=1) +
+    // FL02 GREY sz:7 (packed=1) allows 2 scans in total, of either ordered colour.
     const sharedKey  = itemKey(candidates[0].artNumber, candidates[0].sizeNumber, candidates[0].artCode)
     const current    = scannedMapRef.current[sharedKey] ?? 0
     const totalCap   = candidates.reduce((sum, i) => sum + (i.status === 'out_of_stock' ? 0 : i.quantityPacked), 0)
@@ -437,6 +512,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     if (current >= totalCap && scanDirectRef.current) { addExtraScan(raw, art, size, `more than ordered (${totalCap})`); return }
     if (current >= totalCap) {
       showMsg('warn', `${art} Size : ${size} — Already fully scanned (${totalCap} pkd)` + devSuffix)
+      playWrongPair()
       return
     }
 
@@ -454,8 +530,10 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
       { type: 'qr', key, raw, label: `${extArt} / SZ(${extSize})` }
     ])
     setLastScannedMsg(successText)
-    playScanOk()
-    showMsg('ok', successText + devSuffix)
+    // The party asked for one MRP of this article: still counted, but say so (owner, 3 Dec 2026).
+    const mrpWarn = mrpWarning(scanNotesRef.current, scanItemsRef.current, art, parsed.mrp)
+    if (mrpWarn) { playWrongPair(); showMsg('warn', `${successText} · ${mrpWarn}` + devSuffix) }
+    else { playScanOk(); showMsg('ok', successText + devSuffix) }
   }
 
   // ── camera ───────────────────────────────────────────────────────────────────
@@ -576,6 +654,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     setScanOrder(order)
     // Only reset verification state when opening a DIFFERENT order
     if (!isSameOrder) {
+      setScanNotes({})
       setScannedMap({})
       setScannedQrs([])
       setManualEntries({})
@@ -589,8 +668,9 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     // load items if not already loaded for this order
     if (!isSameOrder || scanItems.length === 0) {
       try {
-        const data = await getOrderWithItems(order.id)
+        const data = await getOrderForScan(order.id) // lines with colour codes: a wrong colour is caught
         const items = data.items as DetailItem[]
+        setScanNotes(cleanArticleNotes(data.articleNotes))
         // Direct bill from an order (no picker): scans count against the ORDERED pairs.
         setScanItems(order.isEmergency ? items.map(i => ({ ...i, quantityPacked: i.quantityOrdered, status: 'packed' })) : items)
       } catch {
@@ -603,6 +683,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     stopCamera()
     setScanOrder(null)
     setScanItems([])
+    setScanNotes({})
     setScannedMap({})
     setScannedQrs([])
     setManualEntries({})
@@ -655,7 +736,8 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
 
       const msg = `${manualTarget.artNumber} / MANUAL / SZ(${manualTarget.item.sizeNumber ?? '?'}) — updated to ${clamped}`
       setLastScannedMsg(msg)
-      showMsg('ok', msg)
+      const mrpWarn = mrpWarning(scanNotes, [], manualTarget.item.artNumber, price)
+      showMsg(mrpWarn ? 'warn' : 'ok', mrpWarn ? `${msg} · ${mrpWarn}` : msg)
     } else {
       // Add mode: clamp to remaining capacity
       const clamped = Math.min(qty, manualTarget.remaining)
@@ -680,7 +762,8 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
 
       const msg = `${manualTarget.artNumber} / MANUAL / SZ(${manualTarget.item.sizeNumber ?? '?'}) — ${clamped} verified`
       setLastScannedMsg(msg)
-      showMsg('ok', msg)
+      const mrpWarn = mrpWarning(scanNotes, [], manualTarget.item.artNumber, price)
+      showMsg(mrpWarn ? 'warn' : 'ok', mrpWarn ? `${msg} · ${mrpWarn}` : msg)
     }
 
     setManualTarget(null)
@@ -778,8 +861,11 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     }
   }
 
-  /** The bill lines the scans and manual entries make (canonical article names, one line per article + MRP). */
-  function buildScannedLines(qrs: string[], items: DetailItem[]): MrpLine[] {
+  /**
+   * The bill lines the scans and manual entries make (canonical article names, one line per article + MRP).
+   * A line whose article has a Disc % in the order's note bills at that % (owner, 7 Dec 2026).
+   */
+  function buildScannedLines(qrs: string[], items: DetailItem[], notes: ArticleNotes): MrpLine[] {
     // Build MrpLine[] from scannedQrs before clearing scanner state.
     // Use the canonical article name from scanItems (matched via articlesMatch)
     // so that QR code variants (e.g. "SF0204G") are normalised to the registered
@@ -844,7 +930,10 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
       }
     }
 
-    return merged
+    return merged.map((l) => {
+      const disc = noteDiscFor(notes, items, l.artNumber)
+      return disc == null ? l : { ...l, disc }
+    })
   }
 
   // ── save bill ────────────────────────────────────────────────────────────────
@@ -854,7 +943,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     const qrsCopy  = [...scannedQrs]
     // Direct bill from an order: pairs received per order line (scans fill lines in order).
     const packedForSave = scanOrder.isEmergency ? directDiff().packed : null
-    const builtLines = buildScannedLines(qrsCopy, scanItemsRef.current)
+    const builtLines = buildScannedLines(qrsCopy, scanItemsRef.current, scanNotesRef.current)
     setMrpLinesMap(prev => ({ ...prev, [orderId]: builtLines }))
 
     const discPct = typeof lineDiscPct === 'number' ? lineDiscPct : 30
@@ -866,9 +955,15 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
       // On failure (e.g. a box is already on another bill) the scanner stays open with its scans.
       let billed: Awaited<ReturnType<typeof billOrder>>
       try {
-        const rated = resolveRates(billType, billTemplate ? templateRates(billTemplate) : DEFAULT_BILL_RATES, rateEdits)
-        if (rated.error) { setActiveId(null); showMsg('err', rated.error); return }
-        billed = await billOrder(orderId, qrsCopy, builtLines, discPct, { taxType: billType, ...(rated.changed ? { rates: rated.rates } : {}), ...(packedForSave ? { packed: packedForSave } : {}), ...(pickerChoice ? { pickerId: pickerChoice } : {}) })
+        const common = { ...(packedForSave ? { packed: packedForSave } : {}), ...(pickerChoice ? { pickerId: pickerChoice } : {}), bundles: cleanBundles(billBundles), cartons: cleanCartons(billCartons), seenStatus: scanOrder.status }
+        if (billWalk) {
+          if (!walkDiscOk) { setActiveId(null); showMsg('err', 'Bill discount must be 0 to 100 %.'); return }
+          billed = await billOrder(orderId, qrsCopy, builtLines, discPct, { ...common, walkIn: { name: scanOrder.shopkeeperName, paidMode: walkPaid, discountPct: walkDiscNum } })
+        } else {
+          const rated = resolveRates(billType, billTemplate ? templateRates(billTemplate) : DEFAULT_BILL_RATES, rateEdits)
+          if (rated.error) { setActiveId(null); showMsg('err', rated.error); return }
+          billed = await billOrder(orderId, qrsCopy, builtLines, discPct, { ...common, taxType: billType, ...(rated.changed ? { rates: rated.rates } : {}) })
+        }
       } catch (e) {
         setActiveId(null)
         showMsg('err', e instanceof Error ? e.message : 'Could not save the bill. Try again.')
@@ -926,19 +1021,18 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     const LINE_DISC = lineDiscPct === '' ? 30 : Number(lineDiscPct)
     const orders = pendingPrintOrders
     setPrintConfigOpen(false)
-    // Open the window inside the click: browsers block windows opened after a wait (owner reported
-    // Print not working, 21 Nov 2026). Then load every selected bill's saved lines and amounts (ONE
-    // query) — the saved bill is what prints, with its own discount, GST and total — and fill the window.
-    const win = openPrintWindow()
-    if (!win) return
+    // The print preview opens at once ("Preparing…"; 3 Dec 2026 — before: a pop-up window). Then load
+    // every selected bill's saved lines and amounts (ONE query) — the saved bill is what prints, with
+    // its own discount, GST and total — and show it; Print is pressed in the preview.
+    const win = openPrintPreview(billsTitle(orders.map(o => ({ vendor: { name: o.shopkeeperName }, order: { orderNumber: o.orderNumber, billNo: o.billNo } }))))
     try {
       const saved = await getBillsForPrint(orders.map(o => o.id))
       const bills = orders.map((o) => {
         const s = saved[o.id]
         const lines = s && s.lines.length > 0 ? s.lines : (mrpLinesMap[o.id] ?? [])
         return {
-          vendor: { name: o.shopkeeperName, phone: o.shopkeeperPhone ?? null, address: o.shopkeeperAddress ?? null },
-          order:  { orderNumber: o.orderNumber, billNo: o.billNo, billedAt: o.billedAt },
+          vendor: { name: o.shopkeeperName, phone: o.shopkeeperPhone ?? null, address: o.shopkeeperAddress ?? null, gstin: s?.partyGstin ?? null },
+          order:  { orderNumber: o.orderNumber, billNo: o.billNo, billedAt: o.billedAt, bundles: s?.bundles ?? null, cartons: s?.cartons ?? null },
           lines,
           lineDiscPct: s?.lineDiscPct ?? LINE_DISC,
           amounts: s?.amounts ?? undefined,
@@ -946,18 +1040,29 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
       })
       const empty = bills.filter(b => b.lines.length === 0).map(b => b.order.orderNumber)
       const printable = bills.filter(b => b.lines.length > 0)
-      if (printable.length === 0) { win.close(); window.alert(`No bill lines found for ${empty.join(', ')}.`); return }
+      if (printable.length === 0) { win.fail(`No bill lines found for ${empty.join(', ')}.`); return }
       if (empty.length) window.alert(`Not printed (no bill lines): ${empty.join(', ')}`)
       await printInvoices(printable, printConfig, billTemplate, win)
     } catch (e) {
-      win.close()
-      window.alert(`Could not prepare the bill: ${e instanceof Error ? e.message : 'network problem'}. Try again.`)
+      win.fail(`Could not prepare the bill: ${e instanceof Error ? e.message : 'network problem'}. Close and try again.`)
     }
   }
+
+  // Untick every bill. Loaded items stay cached so re-ticking needs no new query.
+  function clearPrintSelection() { setPrintSelectedIds(new Set()) }
 
   // ── Mail selected bills: PDF each, from the shop's Gmail (owner, 21 Nov 2026) ──
   function handleMailBills(selectedOrders: BillerOrder[]) {
     if (selectedOrders.length) setMailOrderIds(selectedOrders.map(o => o.id))
+  }
+
+  // ── WhatsApp / PDF of the selected bills (owner, 14 Dec 2026): one PDF for all of them, 1 server call ──
+  async function handlePdfBills(selectedOrders: BillerOrder[]) {
+    if (!selectedOrders.length || pdfBusy) return
+    setPdfBusy(true)
+    const err = await downloadBillPdf(selectedOrders.map(o => o.id))
+    setPdfBusy(false)
+    if (err) showMsg('err', err)
   }
 
   // Cancel bill (bills are never deleted, owner 23 Nov 2026): asks why, then 1 server call.
@@ -991,8 +1096,9 @@ Why is it cancelled?`)
     const billed = order.status === 'billed'
     setDetailBillLinesLoading(billed)
     // The order's items and (billed) its saved bill, side by side.
+    setDetailNotes({})
     const items = getOrderWithItems(order.id)
-      .then(({ items }) => setDetailItems(items as DetailItem[]))
+      .then(({ order: o, items }) => { setDetailNotes(cleanArticleNotes(o.articleNotes)); setDetailItems(items as DetailItem[]) })
       .catch((e: unknown) => setDetailError(e instanceof Error ? e.message : 'Failed to load order details.'))
       .finally(() => setDetailLoading(false))
     if (billed) {
@@ -1069,7 +1175,14 @@ Why is it cancelled?`)
   })()
 
   // ── Derived lists ────────────────────────────────────────────────────────────
-  const verifyOrders = orders.filter(o => o.status === 'packed')
+  // To bill: open orders and packed ones, newest first (pending orders have no packed time).
+  const when = (o: BillerOrder) => new Date(o.packedAt ?? o.orderedAt ?? 0).getTime()
+  const verifyOrders = orders.filter(o => o.status === 'packed' || o.status === 'pending' || o.status === 'assigned')
+    .sort((a, b) => when(b) - when(a) || b.id - a.id)
+  // Every word typed must be in the shop name or the order number.
+  const billWords = billSearch.toLowerCase().split(/\s+/).filter(Boolean)
+  const shownBills = billWords.length === 0 ? verifyOrders
+    : verifyOrders.filter(o => { const t = `${o.shopkeeperName} ${o.orderNumber}`.toLowerCase(); return billWords.every(w => t.includes(w)) })
   // Newest bill first (owner, 24 Nov 2026).
   const billedOrders = orders.filter(o => o.status === 'billed')
     .sort((a, b) => (b.billedAt ? new Date(b.billedAt).getTime() : 0) - (a.billedAt ? new Date(a.billedAt).getTime() : 0) || b.id - a.id)
@@ -1096,7 +1209,7 @@ Why is it cancelled?`)
         {/* Counts are hidden while making a direct bill: only the bill matters then (owner, 21 Nov 2026). */}
         <div className={`grid grid-cols-4 gap-3 mb-6 ${activeTab === 'emergency' ? 'hidden' : ''}`}>
           <StatCard label="Total"     value={counts.total} />
-          <StatCard label="To Verify" value={counts.packed}  color="text-purple-600 dark:text-purple-400" />
+          <StatCard label="To bill"   value={counts.packed}  color="text-purple-600 dark:text-purple-400" />
           <StatCard label="Billed"    value={counts.billed}  color="text-blue-600 dark:text-blue-400" />
           <StatCard label="My Bills"  value={counts.myBills} color="text-blue-600 dark:text-blue-400" />
         </div>
@@ -1142,48 +1255,66 @@ Why is it cancelled?`)
         )}
 
         {/* ── Bills tab (orders to bill) ── */}
+        {/* Compact rows like Orders → Salesman (owner, 7 Dec 2026): shop, order no · date · salesman,
+            note, status, and ⚡ to bill. The row itself opens the order details. */}
         {activeTab === 'verify' && (
-          <div ref={verifyListRef} className="space-y-3">
-            {verifyOrders.length === 0 && (
-              <div className="text-center py-12 text-muted-foreground text-sm">No orders to bill 🎉</div>
+          <div className="space-y-3">
+            {verifyOrders.length > 0 && (
+              <div className="relative">
+                <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                </svg>
+                <input type="search" data-list-search value={billSearch} onChange={e => setBillSearch(e.target.value)} aria-label="Search orders to bill"
+                  placeholder="Shop or order number"
+                  className="h-10 w-full rounded-xl border border-border bg-background pl-9 pr-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
+              </div>
             )}
-            {verifyOrders.map(order => {
-              const isProcessing = isPending && activeId === order.id
-              return (
-                <div
-                  key={order.id}
-                  data-list-row
-                  onClick={() => handleViewOrder(order)}
-                  className="w-full text-left rounded-xl border border-border bg-card p-4 hover:bg-muted/30 transition-colors cursor-pointer"
-                >
-                  <div className="flex items-start justify-between gap-2 mb-3">
-                    <div>
-                      <button type="button" data-row-open onClick={e => { e.stopPropagation(); handleViewOrder(order) }} className="rounded text-left font-medium text-sm hover:underline">{order.shopkeeperName}</button>
-                      <p className="font-mono text-xs text-muted-foreground mt-0.5">{order.orderNumber}</p>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      {order.isEmergency && <DirectBillBadge />}
-                      <StatusPill status={order.status} />
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-xs text-muted-foreground">{order.isEmergency ? 'Sent to billing' : 'Packed'}: {fmt(order.packedAt)}</p>
-                    </div>
-                    <div onClick={e => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        onClick={() => openScanner(order)}
-                        disabled={isProcessing}
-                        className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 transition-colors"
-                      >
-                        {isProcessing ? '…' : order.isEmergency ? 'Direct bill' : 'Scan Items'}
+            <div ref={verifyListRef} className="space-y-2">
+              {verifyOrders.length === 0 && (
+                <div className="text-center py-12 text-muted-foreground text-sm">No orders to bill 🎉</div>
+              )}
+              {verifyOrders.length > 0 && shownBills.length === 0 && (
+                <div className="text-center py-8 text-muted-foreground text-sm">No order matches this search.</div>
+              )}
+              {shownBills.map(order => {
+                const isProcessing = isPending && activeId === order.id
+                const scanOld = order.status === 'packed' && !order.isEmergency
+                return (
+                  <div key={order.id} data-list-row className="flex items-stretch rounded-xl border border-border bg-card">
+                    <button
+                      type="button"
+                      data-row-open
+                      onClick={() => handleViewOrder(order)}
+                      className="min-w-0 flex-1 text-left rounded-xl px-3.5 py-3 hover:bg-muted/30 active:bg-muted/50 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="min-w-0 flex-1 truncate font-semibold text-sm text-foreground">{order.shopkeeperName}</p>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          {order.status !== 'billed' && <BillAsBadge value={order.billAs} />}
+                          {order.isEmergency && <DirectBillBadge />}
+                          <StatusPill status={order.status} />
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center gap-x-2 gap-y-0.5 flex-wrap text-xs text-muted-foreground">
+                        <span className="font-mono" data-no-translate>{order.orderNumber}</span>
+                        <span aria-hidden>·</span>
+                        <span>{order.status === 'packed' ? fmt(order.packedAt) : fmt(order.orderedAt ?? null)}</span>
+                        {order.salesmanName && <span className="truncate">{`· ${order.salesmanName}`}</span>}
+                      </div>
+                      {order.notes && <p className="mt-1 line-clamp-1 text-xs italic text-muted-foreground">{order.notes}</p>}
+                    </button>
+                    <div className="flex shrink-0 items-center py-2 pr-2.5">
+                      <button type="button" onClick={() => openOrder(order)} disabled={isProcessing}
+                        title={scanOld ? 'Scan items' : 'Bill this order'}
+                        aria-label={`${scanOld ? 'Scan items for' : 'Bill'} ${order.orderNumber}`}
+                        className="flex h-9 w-9 items-center justify-center rounded-lg border border-amber-300 bg-amber-50 text-base text-amber-700 hover:bg-amber-100 disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300 dark:hover:bg-amber-950/60">
+                        {isProcessing ? '…' : <span aria-hidden>⚡</span>}
                       </button>
                     </div>
                   </div>
-                </div>
-              )
-            })}
+                )
+              })}
+            </div>
           </div>
         )}
 
@@ -1197,6 +1328,11 @@ Why is it cancelled?`)
                 pickers={pickers}
                 rateDefaults={billTemplate ? templateRates(billTemplate) : undefined}
                 embedded
+                // "Bill on ORD-…" opens the order's billing screen (owner, 9 Dec 2026), as on the Bills tab.
+                onOpenOrder={(o) => setDirectOrder(orders.find(x => x.id === o.id) ?? {
+                  id: o.id, orderNumber: o.orderNumber, shopkeeperName: o.shopkeeperName, shopkeeperPhone: null, shopkeeperAddress: null,
+                  status: 'pending', packedAt: null, billedAt: null, billerId: null, salesmanId: null, isEmergency: false,
+                })}
                 onBillGenerated={(data) => {
                   const newOrder: BillerOrder = {
                     id:                data.id,
@@ -1226,17 +1362,20 @@ Why is it cancelled?`)
 
         {/* ── Print Bills tab ── */}
         {activeTab === 'generated' && (() => {
-          const allSelected = billedOrders.length > 0 && billedOrders.every(o => printSelectedIds.has(o.id))
+          // Every word typed must match the party, bill no, order no or phone. Ticked bills stay ticked
+          // (and print / mail) even when the search hides them.
+          const words = receiptSearch.trim().toLowerCase().split(/\s+/).filter(Boolean)
+          const visibleReceipts = words.length === 0 ? billedOrders : billedOrders.filter(o => {
+            const text = `${o.shopkeeperName} ${o.billNo ?? ''} ${o.orderNumber} ${o.shopkeeperPhone ?? ''}`.toLowerCase()
+            return words.every(w => text.includes(w))
+          })
+          const allSelected = visibleReceipts.length > 0 && visibleReceipts.every(o => printSelectedIds.has(o.id))
           const selectedOrders = billedOrders.filter(o => printSelectedIds.has(o.id))
           const allLoaded = selectedOrders.every(o => !!printItemsMap[o.id])
 
-          function toggleAll() {
-            if (allSelected) {
-              setPrintSelectedIds(new Set())
-              setPrintItemsMap({})
-            } else {
-              billedOrders.forEach(o => { if (!printSelectedIds.has(o.id)) handleTogglePrintBill(o) })
-            }
+          // Select all = the bills shown (all of them when nothing is searched).
+          function selectAll() {
+            visibleReceipts.forEach(o => { if (!printSelectedIds.has(o.id)) handleTogglePrintBill(o) })
           }
 
           return (
@@ -1257,7 +1396,7 @@ Why is it cancelled?`)
 
               {/* ── Selection card ── */}
               {billedOrders.length > 0 && (
-                <div className="rounded-xl border border-border bg-card overflow-hidden">
+                <div ref={receiptsListRef} className="rounded-xl border border-border bg-card overflow-hidden">
 
                   {/* Card header */}
                   <div className="px-3 py-3 sm:px-4 sm:py-3.5 bg-muted/30 border-b border-border">
@@ -1274,19 +1413,50 @@ Why is it cancelled?`)
                           </span>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={toggleAll}
-                        className="text-xs font-medium text-primary hover:underline shrink-0"
-                      >
-                        {allSelected ? 'Clear all' : 'Select all'}
-                      </button>
+                      <div className="flex items-center gap-3 shrink-0">
+                        {printSelectedIds.size > 0 && (
+                          <button
+                            type="button"
+                            onClick={clearPrintSelection}
+                            className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline"
+                          >
+                            Unselect all
+                          </button>
+                        )}
+                        {!allSelected && (
+                          <button
+                            type="button"
+                            onClick={selectAll}
+                            className="text-xs font-medium text-primary hover:underline"
+                          >
+                            {words.length > 0 ? 'Select shown' : 'Select all'}
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {/* Search: / focuses it, ↓ goes to the first bill (lib/shortcuts/list.ts). */}
+                    <div className="relative mt-2.5">
+                      <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                      </svg>
+                      <input type="search" data-list-search value={receiptSearch} onChange={e => setReceiptSearch(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Escape' && receiptSearch) { e.stopPropagation(); setReceiptSearch('') } }}
+                        aria-label="Search receipts" placeholder="Party, bill no, order no or phone"
+                        className="h-10 w-full rounded-xl border border-border bg-background pl-9 pr-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
+                    </div>
+                    {words.length > 0 && (
+                      <p className="mt-1.5 text-[11px] text-muted-foreground" role="status">
+                        {`${visibleReceipts.length} of ${billedOrders.length} bills`}
+                      </p>
+                    )}
                   </div>
 
                   {/* Rows */}
-                  <div ref={receiptsListRef} className="divide-y divide-border">
-                    {billedOrders.map(order => {
+                  <div className="divide-y divide-border">
+                    {visibleReceipts.length === 0 && (
+                      <p className="px-4 py-8 text-center text-sm text-muted-foreground">No bills match “{receiptSearch.trim()}”.</p>
+                    )}
+                    {visibleReceipts.map(order => {
                       const checked = printSelectedIds.has(order.id)
                       const loading = printLoadingIds.has(order.id)
                       // For emergency bills: use qty from mrpLinesMap (no orderItems); for normal bills: use packed qty from printItemsMap
@@ -1307,7 +1477,7 @@ Why is it cancelled?`)
                           {/* Checkbox — click is independent from row, does NOT open preview */}
                           <button
                             type="button"
-                            aria-label={checked ? 'Deselect for mail' : 'Select for mail'}
+                            aria-label={checked ? 'Unselect bill' : 'Select bill to print or mail'}
                             aria-pressed={checked}
                             data-row-tick
                             onClick={e => { e.stopPropagation(); handleTogglePrintBill(order) }}
@@ -1328,16 +1498,17 @@ Why is it cancelled?`)
                               <button type="button" data-row-open onClick={e => { e.stopPropagation(); setPreviewOrder(order) }} className="min-w-0 truncate rounded text-left text-sm font-medium text-foreground leading-snug hover:underline">{order.shopkeeperName}</button>
                               {order.isEmergency && <DirectBillBadge />}
                             </div>
-                            <div className="flex items-center gap-2 mt-0.5">
-                              {order.billNo && <span className="text-[11px] font-bold text-foreground">{`Bill ${order.billNo}`}</span>}
-                              <span className="font-mono text-[11px] text-muted-foreground">{order.orderNumber}</span>
-                              <span className="text-[11px] text-muted-foreground">·</span>
-                              <span className="text-[11px] text-muted-foreground">{fmt(order.billedAt)}</span>
+                            {/* Each piece stays whole; on a narrow phone the date drops to its own line. */}
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground">
+                              {order.billNo && <span className="whitespace-nowrap font-bold text-foreground">{`Bill ${order.billNo}`}</span>}
+                              <span className="whitespace-nowrap font-mono">{order.orderNumber}</span>
+                              <span className="whitespace-nowrap">{fmt(order.billedAt)}</span>
                             </div>
                           </div>
 
-                          {/* Right side */}
+                          {/* Right side: pairs over paid on a phone (frees width for the party name), side by side from sm. */}
                           <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
                             {loading && (
                               <svg className="w-3.5 h-3.5 text-muted-foreground animate-spin" fill="none" viewBox="0 0 24 24">
                                 <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/>
@@ -1345,12 +1516,13 @@ Why is it cancelled?`)
                               </svg>
                             )}
                             {!loading && pairs !== null && (
-                              <span className="inline-flex items-center rounded-full bg-blue-100 dark:bg-blue-900/30 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-blue-100 dark:bg-blue-900/30 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-blue-700 dark:text-blue-400">
                                 {`${pairs} ${pairs === 1 ? 'pair' : 'pairs'}`}
                               </span>
                             )}
                             {/* No status label: every bill in Receipts is billed (owner, 24 Nov 2026). Paid / part-paid / unpaid instead. */}
                             {!loading && <PaidBadge total={order.billTotalPaise} unpaid={order.unpaidPaise} />}
+                            </div>
                             {/* Chevron hint */}
                             <svg className="w-3.5 h-3.5 text-muted-foreground/50 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
@@ -1480,6 +1652,7 @@ Why is it cancelled?`)
                               {ci === 0 && (
                                 <td className="px-4 py-2.5 font-semibold text-xs align-top border-r border-border" rowSpan={colorGroups.length}>
                                   {artNumber}
+                                  <ArticleNoteChip note={noteFor(detailNotes, artNumber)} className="mt-1 block w-fit max-w-[10rem]" />
                                   {/* ord = salesman → muted */}
                                   <span className="block font-normal text-muted-foreground tabular-nums mt-0.5">{allOrd} ord</span>
                                   {/* pkd = picker → always green */}
@@ -1592,14 +1765,14 @@ Why is it cancelled?`)
                 return <BillDetailCard lines={detailBill.lines} lineDiscPct={detailBill.lineDiscPct} amounts={detailBill.amounts} unpaidPaise={detailBill.unpaidPaise} />
               })()}
 
-              {detailOrder.status === 'packed' && (
+              {['packed', 'pending', 'assigned'].includes(detailOrder.status) && (
                 <button
                   type="button"
                   disabled={isPending && activeId === detailOrder.id}
-                  onClick={() => openScanner(detailOrder)}
+                  onClick={() => { const o = detailOrder; setDetailOrder(null); openOrder(o) }}
                   className="w-full rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50 transition-colors"
                 >
-                  Scan Items
+                  {detailOrder.status === 'packed' && !detailOrder.isEmergency ? 'Scan Items' : 'Bill'}
                 </button>
               )}
 
@@ -1626,10 +1799,10 @@ Why is it cancelled?`)
                 <button
                   type="button"
                   disabled={isPending}
-                  onClick={() => { const o = detailOrder; setDetailOrder(null); setEditBillOrder(o) }}
+                  onClick={() => { const o = detailOrder; setDetailOrder(null); startEditBill(o) }}
                   className="w-full rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-semibold text-foreground hover:bg-muted disabled:opacity-50 transition-colors"
                 >
-                  Edit bill (scan boxes on / off)
+                  {adminEdit ? 'Edit bill' : 'Edit bill (scan boxes on / off)'}
                 </button>
               )}
 
@@ -1665,7 +1838,86 @@ Why is it cancelled?`)
         />
       )}
 
+      {/* ── Admin Edit bill on the Direct Billing screen (owner, 1 Dec 2026) ── */}
+      {adminEditOrder && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-background" role="dialog" aria-modal="true" aria-label={`Edit bill ${adminEditOrder.billNo ?? adminEditOrder.orderNumber}`}>
+          <DialogKeys onClose={() => setAdminEditOrder(null)} />
+          <div className="sticky top-0 z-40 flex items-center gap-3 border-b border-border bg-background/95 px-3 py-2.5 backdrop-blur sm:px-4">
+            <button type="button" onClick={() => setAdminEditOrder(null)} aria-label="Back to bills"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border hover:bg-muted">
+              <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
+            </button>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-base font-bold">Edit bill <span className="font-mono" data-no-translate>{adminEditOrder.billNo ?? ''}</span> <span className="font-normal text-muted-foreground" data-no-translate>· {adminEditOrder.shopkeeperName}</span></p>
+              <p className="truncate text-xs text-muted-foreground">Change anything, then Save changes. Closing keeps new scans for this edit; the bill changes only on Save.</p>
+            </div>
+          </div>
+          <div className="mx-auto max-w-6xl px-3 py-3 sm:px-4">
+            <BillingScannerPage
+              key={adminEditOrder.id}
+              editOrderId={adminEditOrder.id}
+              vendors={vendors}
+              articles={articles}
+              pickers={pickers}
+              rateDefaults={billTemplate ? templateRates(billTemplate) : undefined}
+              embedded
+              onEditDiscarded={() => { setAdminEditOrder(null); showMsg('ok', 'Edit discarded — the bill is as it was.') }}
+              onBillEdited={(r) => {
+                const o = adminEditOrder
+                const next = { ...o, billNo: r.billNo, billedPairs: r.totals.totalQty, shopkeeperName: r.shopkeeperName, shopkeeperPhone: r.shopkeeperPhone, shopkeeperAddress: r.shopkeeperAddress }
+                setMrpLinesMap(prev => ({ ...prev, [o.id]: r.lines.map(l => ({ artNumber: l.artNumber, mrp: l.mrp, qty: l.qty, hsn: l.hsn ?? null })) }))
+                setOrders(prev => prev.map(x => x.id === o.id ? { ...x, ...next } : x))
+                setAdminEditOrder(null)
+                showMsg('ok', `Bill ${r.billNo} saved${r.stock.unscanned_dispatch ? ` · ${r.stock.unscanned_dispatch} box(es) went out as Unscanned dispatch` : ''}`)
+                // Show the edited bill as it prints (reloads its saved lines and amounts: 1 query).
+                setPreviewOrder(next)
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* ── Scan & verify modal ── */}
+      {/* ── Direct bill on the Direct Billing screen (orders sent with ⚡) ── */}
+      {directOrder && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-background" role="dialog" aria-modal="true" aria-label={`Direct bill ${directOrder.orderNumber}`}>
+          <DialogKeys onClose={() => setDirectOrder(null)} />
+          <div className="sticky top-0 z-40 flex items-center gap-3 border-b border-border bg-background/95 px-3 py-2.5 backdrop-blur sm:px-4">
+            <button type="button" onClick={() => setDirectOrder(null)} aria-label="Back to bills"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border hover:bg-muted">
+              <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
+            </button>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-base font-bold">⚡ Direct bill</p>
+              <p className="truncate text-xs text-muted-foreground">Scans are saved as you go — closing keeps them for this order.</p>
+            </div>
+          </div>
+          <div className="mx-auto max-w-6xl px-3 py-3 sm:px-4">
+            <BillingScannerPage
+              key={directOrder.id}
+              orderId={directOrder.id}
+              vendors={[]}
+              articles={articles}
+              pickers={pickers}
+              rateDefaults={billTemplate ? templateRates(billTemplate) : undefined}
+              embedded
+              onBillGenerated={(res) => {
+                const id = directOrder.id
+                const billed = { status: 'billed', isEmergency: true, billNo: res.billNo, billerId: currentBillerId ?? null, billedAt: new Date(res.billedAt) }
+                // An order opened from Direct Billing may not be in this list yet: it is added.
+                setOrders(prev => prev.some(o => o.id === id) ? prev.map(o => o.id === id ? { ...o, ...billed } : o) : [{ ...directOrder, ...billed }, ...prev])
+                setDirectOrder(null)
+                showMsg('ok', `${res.orderNumber} billed · bill ${res.billNo}`)
+                // Ticked in Receipts like a new Direct bill, so Print / WhatsApp / PDF are one tap away.
+                setPrintItemsMap(prev => ({ ...prev, [id]: prev[id] ?? [] }))
+                setPrintSelectedIds(prev => new Set([...prev, id]))
+                setActiveTab('generated')
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {scanOrder && (
         <div className="fixed inset-0 z-50 flex flex-col bg-background">
           <DialogKeys onClose={closeScanner} />
@@ -1683,7 +1935,7 @@ Why is it cancelled?`)
             </button>
             <div className="flex-1 min-w-0">
               <p className="font-semibold text-sm text-foreground truncate">{scanOrder.shopkeeperName}</p>
-              <p className="font-mono text-[11px] text-muted-foreground">{scanOrder.orderNumber}</p>
+              <p className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">{scanOrder.orderNumber} <BillAsBadge value={scanOrder.billAs} always /></p>
             </div>
             {/* Progress pill */}
             <span className={`shrink-0 inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold tabular-nums ${
@@ -1914,6 +2166,10 @@ Why is it cancelled?`)
                           )}
                         </div>
                       </div>
+                      {/* The party's request for this article (owner, 3 Dec 2026) */}
+                      {noteFor(scanNotes, artNumber) && (
+                        <ArticleNoteChip note={noteFor(scanNotes, artNumber)} className="mt-2 text-xs" />
+                      )}
                     </div>
 
                     {/* Table — one row per size */}
@@ -2102,6 +2358,15 @@ Why is it cancelled?`)
                 onBlur={() => { if (lineDiscPct === '') setLineDiscPct(30) }}
                 className="w-16 h-7 rounded-lg border border-input bg-background px-2 text-xs text-center focus:outline-none focus:ring-1 focus:ring-ring"
               />
+              {(() => {
+                // Articles with their own Disc % in the order's note bill at that % (owner, 7 Dec 2026).
+                const own = Object.entries(scanNotes).filter(([, n]) => n.disc != null)
+                return own.length > 0 && (
+                  <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    {own.map(([a, n]) => `${a} ${formatPct(n.disc!)}`).join(', ')} (order note)
+                  </span>
+                )
+              })()}
             </div>
             {needsBillPicker && (
               <label className="flex min-w-[200px] flex-1 items-center gap-2 text-xs font-medium">
@@ -2113,15 +2378,59 @@ Why is it cancelled?`)
                 </select>
               </label>
             )}
-            <div className="min-w-[220px] flex-1">
-              <BillTypeChoice compact value={billType} onChange={setBillType} partyDefault={scanOrder.taxType ?? null} disabled={isPending} />
-            </div>
-            <BillRatesFields compact taxType={billType} defaults={billTemplate ? templateRates(billTemplate) : DEFAULT_BILL_RATES} edits={rateEdits} onChange={setRateEdits} disabled={isPending} />
+            <label className="flex items-center gap-2 text-xs font-medium" title="Printed big on the bill for the tempo driver">
+              <span className="shrink-0">Bundles</span>
+              <input type="number" inputMode="numeric" min="1" max={MAX_BUNDLES} step="1" placeholder="—" value={billBundles} disabled={isPending}
+                onChange={e => setBillBundles(e.target.value.replace(/\D/g, '').slice(0, 3))}
+                className="h-9 w-16 rounded-lg border border-input bg-background px-2 text-center text-base font-bold tabular-nums focus:outline-none focus:ring-2 focus:ring-ring" />
+            </label>
+            <label className="flex items-center gap-2 text-xs font-medium" title="Cartons, printed with the bundles as 7B/2K">
+              <span className="shrink-0">Cartons</span>
+              <input type="number" inputMode="numeric" min="1" max={MAX_CARTONS} step="1" placeholder="—" value={billCartons} disabled={isPending}
+                onChange={e => setBillCartons(e.target.value.replace(/\D/g, '').slice(0, 3))}
+                className="h-9 w-16 rounded-lg border border-input bg-background px-2 text-center text-base font-bold tabular-nums focus:outline-none focus:ring-2 focus:ring-ring" />
+            </label>
             {(() => {
-              const live = buildScannedLines(scannedQrs, scanItems)
+              const warn = cartonWarning(scanNotes, cleanCartons(billCartons))
+              return warn && <p role="status" className="basis-full text-xs font-semibold text-amber-700 dark:text-amber-300">⚠ {warn}</p>
+            })()}
+            <button type="button" aria-pressed={billWalk} onClick={() => setBillWalk(w => !w)} disabled={isPending}
+              title="Cash walk-in bill: paid now, not on the party ledger"
+              className={`h-9 shrink-0 rounded-lg border px-3 text-xs font-semibold ${billWalk ? 'border-emerald-600 bg-emerald-600/15 text-emerald-800 dark:text-emerald-200' : 'border-border hover:bg-muted'}`}>
+              {billWalk ? '✓ Cash walk-in' : 'Cash walk-in'}
+            </button>
+            {billWalk ? (
+              <div className="flex min-w-[220px] flex-1 flex-wrap items-center gap-2 rounded-lg border border-emerald-600/40 bg-emerald-600/10 px-2 py-1">
+                <span className="text-[11px] font-semibold text-emerald-900 dark:text-emerald-200">Without GST · paid now · not on the party ledger</span>
+                <div role="radiogroup" aria-label="Paid by" className="flex gap-1">
+                  {(['cash', 'upi'] as const).map(m => (
+                    <button key={m} type="button" role="radio" aria-checked={walkPaid === m} onClick={() => setWalkPaid(m)} disabled={isPending}
+                      className={`h-7 rounded-md border px-2.5 text-xs font-semibold ${walkPaid === m ? 'border-primary bg-primary text-primary-foreground' : 'border-border bg-background hover:bg-muted'}`}>
+                      {m === 'cash' ? 'Cash' : 'UPI'}
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-1 text-xs text-muted-foreground">
+                  Bill disc %
+                  <input type="number" min="0" max="100" step="0.5" value={walkDisc} onChange={e => setWalkDisc(e.target.value)} disabled={isPending}
+                    className={`h-7 w-14 rounded-md border bg-background px-1 text-center text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring ${walkDiscOk ? 'border-input' : 'border-red-500'}`} />
+                </label>
+              </div>
+            ) : (
+              <>
+                <div className="min-w-[220px] flex-1">
+                  <BillTypeChoice compact value={billType} onChange={setBillType} partyDefault={scanOrder.taxType ?? null} disabled={isPending} />
+                </div>
+                <BillRatesFields compact taxType={billType} defaults={billTemplate ? templateRates(billTemplate) : DEFAULT_BILL_RATES} edits={rateEdits} onChange={setRateEdits} disabled={isPending} />
+              </>
+            )}
+            {(() => {
+              const live = buildScannedLines(scannedQrs, scanItems, scanNotes)
               if (!live.length) return null
-              const t = computeBillTotals(live, typeof lineDiscPct === 'number' ? lineDiscPct : 30, billType,
-                ratesBp(resolveRates(billType, billTemplate ? templateRates(billTemplate) : DEFAULT_BILL_RATES, rateEdits).rates))
+              const t = billWalk
+                ? computeBillTotals(live, typeof lineDiscPct === 'number' ? lineDiscPct : 30, 'untaxed', { discountBp: toBp(walkDiscOk ? walkDiscNum : 0) })
+                : computeBillTotals(live, typeof lineDiscPct === 'number' ? lineDiscPct : 30, billType,
+                  ratesBp(resolveRates(billType, billTemplate ? templateRates(billTemplate) : DEFAULT_BILL_RATES, rateEdits).rates))
               return (
                 <p className="ml-auto text-right text-xs text-muted-foreground">
                   {`Net payable · ${t.totalQty} pairs `}
@@ -2292,7 +2601,7 @@ Why is it cancelled?`)
         </div>
       )}
 
-      {/* ── Sticky bottom bar — Mail the ticked bills (on phones above the bottom menu bar) ── */}
+      {/* ── Sticky bottom bar — Print / Mail / WhatsApp / PDF / Unselect the ticked bills (on phones above the bottom menu bar) ── */}
       {activeTab === 'generated' && printSelectedIds.size > 0 && (() => {
         const selectedOrders = billedOrders.filter(o => printSelectedIds.has(o.id))
         const allLoaded = selectedOrders.every(o => !!printItemsMap[o.id])
@@ -2316,22 +2625,81 @@ Why is it cancelled?`)
                       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z"/>
                     </svg>
                   )}
+                  <button
+                    type="button"
+                    onClick={clearPrintSelection}
+                    aria-label="Unselect all bills"
+                    title="Unselect all"
+                    className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0"
+                  >
+                    <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                    <span className="hidden sm:inline">Unselect</span>
+                  </button>
                 </div>
               )}
+
+              {/* Print button — one print window with every ticked bill (one query for all of them) */}
+              <button
+                type="button"
+                disabled={noneSelected}
+                onClick={() => handlePrintBills(selectedOrders)}
+                className={`flex items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
+                  noneSelected ? 'hidden' : ''
+                }`}
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                </svg>
+                Print
+              </button>
 
               {/* Mail button */}
               <button
                 type="button"
                 disabled={noneSelected}
                 onClick={() => handleMailBills(selectedOrders)}
-                className={`flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-semibold text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
+                aria-label="Email the ticked bills"
+                title="Mail"
+                className={`flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card px-3 sm:px-4 py-2.5 text-sm font-semibold text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
                   noneSelected ? 'hidden' : ''
                 }`}
               >
                 <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden>
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
                 </svg>
-                Mail
+                <span className="hidden sm:inline">Mail</span>
+              </button>
+
+              {/* WhatsApp button — share the PDF / send from the office WhatsApp */}
+              <button
+                type="button"
+                disabled={noneSelected}
+                onClick={() => setWaOrderIds(selectedOrders.map(o => o.id))}
+                aria-label="Send the ticked bills on WhatsApp"
+                title="WhatsApp"
+                className={`flex items-center justify-center gap-1.5 rounded-xl border border-emerald-600/40 bg-card px-3 sm:px-4 py-2.5 text-sm font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
+                  noneSelected ? 'hidden' : ''
+                }`}
+              >
+                <MessageCircle className="w-4 h-4" aria-hidden />
+                <span className="hidden sm:inline">WhatsApp</span>
+              </button>
+
+              {/* PDF button — the ticked bills as one PDF file */}
+              <button
+                type="button"
+                disabled={noneSelected || pdfBusy}
+                onClick={() => handlePdfBills(selectedOrders)}
+                aria-label="Download the ticked bills as PDF"
+                title="Download PDF"
+                className={`flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card px-3 sm:px-4 py-2.5 text-sm font-semibold text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0 ${
+                  noneSelected ? 'hidden' : ''
+                }`}
+              >
+                <Download className={`w-4 h-4 ${pdfBusy ? 'animate-pulse' : ''}`} aria-hidden />
+                <span className="hidden sm:inline">{pdfBusy ? 'PDF…' : 'PDF'}</span>
               </button>
 
             </div>
@@ -2340,6 +2708,7 @@ Why is it cancelled?`)
       })()}
 
       {mailOrderIds && <BillMailDialog orderIds={mailOrderIds} onClose={() => setMailOrderIds(null)} />}
+      {waOrderIds && <BillWhatsAppDialog orderIds={waOrderIds} onClose={() => setWaOrderIds(null)} />}
 
       {previewOrder && (
         <BillPreviewDialog
@@ -2349,7 +2718,7 @@ Why is it cancelled?`)
           fallbackLines={mrpLinesMap[previewOrder.id]}
           fallbackDiscPct={lineDiscPct === '' ? 30 : Number(lineDiscPct)}
           onClose={() => setPreviewOrder(null)}
-          onEdit={previewOrder.status === 'billed' ? () => { const o = previewOrder; setPreviewOrder(null); setEditBillOrder(o) } : undefined}
+          onEdit={previewOrder.status === 'billed' ? () => { const o = previewOrder; setPreviewOrder(null); startEditBill(o) } : undefined}
           onCancelBill={previewOrder.status === 'billed' ? () => { if (confirmCancelBill(previewOrder)) setPreviewOrder(null) } : undefined}
         />
       )}
@@ -2373,7 +2742,9 @@ Why is it cancelled?`)
                 <svg className="w-4 h-4 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
                 </svg>
-                <h2 className="text-sm font-semibold text-foreground">Print Options</h2>
+                <h2 className="text-sm font-semibold text-foreground">
+                  {pendingPrintOrders.length > 1 ? `Print ${pendingPrintOrders.length} bills` : 'Print Options'}
+                </h2>
               </div>
               <button
                 type="button"
@@ -2448,7 +2819,7 @@ Why is it cancelled?`)
 /** Small mark for a bill made without the picker (Direct bill). */
 function DirectBillBadge() {
   return (
-    <span title="Direct bill (no picker)" className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
+    <span title="Direct bill (no picker)" className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
       ⚡ Direct
     </span>
   )

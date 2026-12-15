@@ -3,11 +3,9 @@
 import { ShopOrdersPanel } from '@/components/orders/shop-orders-panel'
 import { useState, useEffect } from 'react'
 import { PageNav } from '@/components/page-nav'
-import { SalesmanDashboard } from '../salesman/salesman-dashboard'
-import { PickerDashboard } from '../picker/picker-dashboard'
-import { BillerDashboard } from '../biller/biller-dashboard'
+import { BillerWithCatalogue, SalesmanWithCatalogue } from '@/components/orders/with-catalogue'
 import { DispatcherDashboard } from '../dispatcher/dispatcher-dashboard'
-import type { CatalogueData } from '@/app/actions/catalogue'
+import type { DeliveryDriver, DispatchOrder } from '@/lib/delivery/queue'
 import type { BillingVendor } from '@/components/billing-scanner-page'
 import type { OrderSet } from '@/app/actions/sets'
 import { tablistKeyDown, useTabKeys } from '@/lib/shortcuts/tabs'
@@ -16,12 +14,14 @@ interface Props {
   roles: string[]
   salesmanOrders: any[]
   userName: string
-  pickerQueue: any[]
+  /** The signed-in user's id (the salesman tab uses it). */
   currentPickerId: string
   billerOrders: any[]
   currentBillerId: string
-  dispatcherOrders: any[]
-  catalogue: CatalogueData
+  dispatcherOrders: DispatchOrder[]
+  deliveryDrivers?: DeliveryDriver[]
+  /** The catalogue's version; the screens take the catalogue from the phone's saved copy (PERF-02). */
+  catalogueVersion: string
   sets: OrderSet[]
   pickers: { id: string; name: string | null }[]
   billingVendors?: BillingVendor[]
@@ -104,24 +104,23 @@ export function MultiRoleOrdersHub({
   roles,
   salesmanOrders,
   userName,
-  pickerQueue,
   currentPickerId,
   billerOrders,
   currentBillerId,
   dispatcherOrders,
-  catalogue,
+  deliveryDrivers = [],
+  catalogueVersion,
   sets,
   pickers,
   billingVendors = [],
 }: Props) {
   const hasSalesman   = roles.includes('salesman')
-  const hasPicker     = roles.includes('picker')
   const hasBiller     = roles.includes('biller')
   const hasDispatcher = roles.includes('dispatcher')
 
+  // No Picker tab (owner, 7 Dec 2026): a picker sees his own pairs and pay on Home.
   const TABS: Tab[] = [
     ...(hasSalesman   ? [{ value: 'salesman',   label: 'Salesman' }]   : []),
-    ...(hasPicker     ? [{ value: 'picker',     label: 'Picker' }]     : []),
     ...(hasBiller     ? [{ value: 'biller',     label: 'Biller' }]     : []),
     ...(hasDispatcher ? [{ value: 'dispatcher', label: 'Dispatcher' }] : []),
   ]
@@ -155,7 +154,7 @@ export function MultiRoleOrdersHub({
           <div className="min-w-0">
             <h1 className="text-lg sm:text-xl font-bold tracking-tight text-foreground">Orders<span className="hidden md:inline">{TABS.length > 1 ? ` · ${TABS.find(t => t.value === activeTab)?.label ?? ''}` : ''}</span></h1>
             {TABS.length > 1 && (
-              <p className="hidden sm:block text-sm text-muted-foreground mt-0.5">Switch between your roles: orders, picking, billing, dispatch</p>
+              <p className="hidden sm:block text-sm text-muted-foreground mt-0.5">Switch between your roles: orders, billing, dispatch</p>
             )}
           </div>
           <PageNav />
@@ -168,21 +167,17 @@ export function MultiRoleOrdersHub({
         {TABS.length > 1 && <div className="md:hidden"><GridTabBar tabs={TABS} active={activeTab} onChange={handleTabChange} /></div>}
 
         {hasSalesman && activeTab === 'salesman' && (
-          <SalesmanDashboard orders={salesmanOrders} userName={userName} userId={currentPickerId} embedded catalogue={catalogue} sets={sets} pickers={pickers} />
-        )}
-
-        {hasPicker && activeTab === 'picker' && (
-          <PickerDashboard queue={pickerQueue} currentPickerId={currentPickerId} embedded />
+          <SalesmanWithCatalogue orders={salesmanOrders} userName={userName} userId={currentPickerId} embedded catalogueVersion={catalogueVersion} sets={sets} pickers={pickers} />
         )}
 
         {hasBiller && (
           <div className={activeTab === 'biller' ? '' : 'hidden'}>
-            <BillerDashboard orders={billerOrders} currentBillerId={currentBillerId} vendors={billingVendors} articles={catalogue.articles.map(a => a.artNumber)} pickers={pickers} embedded />
+            <BillerWithCatalogue orders={billerOrders} currentBillerId={currentBillerId} vendors={billingVendors} catalogueVersion={catalogueVersion} pickers={pickers} embedded />
           </div>
         )}
 
         {hasDispatcher && activeTab === 'dispatcher' && (
-          <DispatcherDashboard orders={dispatcherOrders} embedded />
+          <DispatcherDashboard orders={dispatcherOrders} drivers={deliveryDrivers} currentDispatcherId={currentBillerId} embedded />
         )}
       </div>
     </div>

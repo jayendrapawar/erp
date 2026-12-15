@@ -6,6 +6,9 @@ import { createHarness, harnessEnabled, type Harness } from './_harness'
 import { recordBoxScan, voidScanEvent } from '../../lib/inventory/scan-service'
 import { correctStock, undoCorrection } from '../../lib/inventory/adjust'
 import { listMovements, listStock, stockSummary } from '../../lib/inventory/stock-queries'
+import { LABEL_MONTH } from '../../lib/inventory/dated-stock'
+import { parseQr } from '../../lib/qr/parser'
+import { BOX_SAMPLES, CARTON_SAMPLES } from '../qr/corpus'
 import type { Actor } from '../../lib/db/types'
 
 // Two real box labels of one SKU (PUG-N42 White size 6, MRP 339.50).
@@ -46,6 +49,16 @@ describe('inventory screen: stock, value, movements, corrections (integration)',
     assert.equal((await listStock(h.db, { division: 'Sparx' })).total, 0)
   })
 
+  test('stock list carries the main photo (lowest sortOrder; shared url#CODE trimmed); none = null', async () => {
+    assert.equal((await listStock(h.db, { articleId })).rows[0].photo, null)
+    await h.db.execute(sql`INSERT INTO article_photos ("articleId", url, pathname, "sortOrder") VALUES
+      (${articleId}, 'https://blob.test/catalogue/b.webp', 'catalogue/b.webp', 2),
+      (${articleId}, 'https://blob.test/catalogue/a.webp#PUGN42G', 'catalogue/a.webp', 1)`)
+    assert.equal((await listStock(h.db, { articleId })).rows[0].photo, 'https://blob.test/catalogue/a.webp')
+    assert.equal((await listStock(h.db, { articleId: unrelatedId })).rows[0].photo, null)
+    await h.db.execute(sql`DELETE FROM article_photos WHERE "articleId" = ${articleId}`)
+  })
+
   test('correction adds unscanned pairs, valued at the size\'s average MRP; retry posts once', async () => {
     const requestId = randomUUID()
     assert.deepEqual(await correct(sku6, 3, 'found in back room', requestId), { posted: true, pairsNow: 5 })
@@ -72,6 +85,17 @@ describe('inventory screen: stock, value, movements, corrections (integration)',
     await assert.rejects(correct(sku6, 0), /whole number/)
   })
 
+  test('made month read in SQL agrees with the label parser (carton date; box month for manual cartons)', async () => {
+    const raws = [...CARTON_SAMPLES.map((c) => c.raw), ...BOX_SAMPLES.map((b) => b.raw), 'not a label']
+    const r = await h.db.execute<{ raw: string; m: string | null }>(sql`SELECT x AS raw, ${LABEL_MONTH(sql`x`)}::text AS m FROM json_array_elements_text(${JSON.stringify(raws)}::json) x`)
+    for (const row of r.rows) {
+      const f = parseQr(row.raw).fields
+      const want = f.cartonDate ? `${f.cartonDate.value.slice(0, 7)}-01`
+        : f.mfgYear && f.mfgMonth && row.raw.startsWith('A1') ? `${f.mfgYear.value}-${String(f.mfgMonth.value).padStart(2, '0')}-01` : null
+      assert.equal(row.m, want, row.raw)
+    }
+  })
+
   test('movements list kinds, filters and undo of corrections', async () => {
     const all = await listMovements(h.db, {})
     assert.ok(all.rows.length >= 6)
@@ -79,6 +103,9 @@ describe('inventory screen: stock, value, movements, corrections (integration)',
     const scans = await listMovements(h.db, { kind: 'scan' })
     assert.equal(scans.rows.length, 2)
     assert.equal(scans.rows[0].mrp, 339.5)
+    // MFG from the box label (0726 = Jul 2026); hand corrections have none.
+    assert.deepEqual(scans.rows.map((m) => m.made), ['2026-07', '2026-07'])
+    assert.ok(all.rows.filter((m) => m.kind === 'correction').every((m) => m.made === null && m.billRef === null))
     const corrections = await listMovements(h.db, { kind: 'correction', articleId })
     assert.ok(corrections.rows.every((m) => m.canUndo && m.kind === 'correction'))
     // Undo the +3 on size 6: unscanned is 0 now, so it would go negative → refused.
@@ -112,5 +139,14 @@ describe('inventory screen: stock, value, movements, corrections (integration)',
     assert.equal(v.pairs, before.pairs - 1)
     const mism = await h.db.execute<{ n: number }>(sql`SELECT count(*)::int n FROM stock_balance_mismatches`)
     assert.equal(Number(mism.rows[0].n), 0)
+  })
+
+  test('search "204": whole-word matches (name or code) come before 2040, 2042', async () => {
+    for (const [name, code] of [['AB-2040', 'AB2040G'], ['AC-2042', 'AC2042G'], ['ZZ-204', 'ZZ0204G'], ['QQ-9', 'QQ204L']]) {
+      const id = Number((await h.db.execute<{ id: number }>(sql`INSERT INTO articles ("artName","artCode",color,"colorCode") VALUES (${name},${code},'Black','BKBK') RETURNING id`)).rows[0].id)
+      await h.db.execute(sql`INSERT INTO article_sizes ("articleId","sizeLabel","sortOrder") VALUES (${id},'8',1)`)
+    }
+    const { rows } = await listStock(h.db, { search: '204', inStockOnly: false })
+    assert.deepEqual(rows.map((r) => r.artName), ['QQ-9', 'ZZ-204', 'AB-2040', 'AC-2042'])
   })
 })

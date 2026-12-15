@@ -1,15 +1,15 @@
 // Payments: printing a receipt or a party statement, WhatsApp links, dates (client only).
-// The print window opens inside the click (browsers block windows opened after a wait), then the
-// shop details (Master → Bill template, 1 query) are filled in.
+// The print preview (lib/print-preview.ts) opens at once, then the shop details (Master → Bill
+// template, 1 query) are filled in; Print is pressed in the preview (3 Dec 2026; before: a pop-up
+// window that printed itself).
 
-import { openPrintWindow } from '@/lib/bill-html'
+import { openPrintPreview, type PrintPreviewHandle } from '@/lib/print-preview'
 import { getBillTemplate } from '@/app/actions/bill-template'
 import { formatRs } from '@/lib/billing/bill-amounts'
 import { ratePaise } from '@/lib/billing/bill-totals'
 import type { BillTemplate } from '@/lib/bill-template'
 import type { Statement } from '@/lib/payments/queries'
 import type { CreditNotePrint } from '@/lib/payments/credit-notes'
-import type { SlipView } from '@/lib/payments/slips'
 
 /** Today in India (YYYY-MM-DD). */
 export function istToday(): string {
@@ -42,12 +42,12 @@ function page(title: string, t: BillTemplate | null, body: string): string {
   </style></head><body>
   <div class="shop"><div><h1>${esc(t?.shopName ?? 'SHAYONA SHOE PALACE')}</h1><div class="muted">${esc(t?.address ?? '')}</div>
   ${t?.gstin ? `<div class="muted">GSTIN ${esc(t.gstin)}</div>` : ''}</div><div class="r"><b>${esc(title)}</b></div></div>
-  ${body}<script>window.onload=()=>window.print()</script></body></html>`
+  ${body}</body></html>`
 }
 
-async function fill(win: Window, title: string, body: string) {
+async function fill(win: PrintPreviewHandle, title: string, body: string) {
   const t = await getBillTemplate().catch(() => null)
-  win.document.open(); win.document.write(page(title, t, body)); win.document.close(); win.focus()
+  win.show(page(title, t, body))
 }
 
 export interface ReceiptPrint {
@@ -58,8 +58,7 @@ export interface ReceiptPrint {
 }
 
 export async function printReceipt(r: ReceiptPrint) {
-  const win = openPrintWindow()
-  if (!win) return
+  const win = openPrintPreview(`Payment receipt ${r.receiptNo}`)
   const how = r.mode === 'cheque' ? `Cheque no. ${esc(r.chequeNo)}, ${esc(r.chequeBank)}, dated ${esc(dayText(r.chequeDate))}${r.status === 'pending' ? ' (counted when deposited)' : ''}`
     : `${r.mode.toUpperCase()}${r.reference ? ` · ref. ${esc(r.reference)}` : ''}`
   const body = `
@@ -75,8 +74,7 @@ export async function printReceipt(r: ReceiptPrint) {
 }
 
 export async function printStatement(s: Statement) {
-  const win = openPrintWindow()
-  if (!win) return
+  const win = openPrintPreview(`Statement — ${s.party.partyName}`)
   const body = `
     <p><b>${esc(s.party.partyName)}</b><br><span class="muted">${esc(s.party.address)}${s.party.gst ? ` · GSTIN ${esc(s.party.gst)}` : ''}</span></p>
     <p>Statement from <b>${esc(dayText(s.from))}</b> to <b>${esc(dayText(s.to))}</b></p>
@@ -105,14 +103,14 @@ export function statementText(s: Statement): string {
 
 /** A GST credit note (or, against a bill without GST, a plain credit note). */
 export async function printCreditNote(p: CreditNotePrint) {
-  const win = openPrintWindow()
-  if (!win) return
+  const win = openPrintPreview(`Credit note ${p.noteNo}`)
   const T = p.totals
   const pct = (bp: number) => `${Number((bp / 100).toFixed(2))}%`
-  const rate = (mrp: number) => ratePaise(mrp, p.lineDiscPct ?? 0) / 100
+  // Each returned row at the % it was sold at (item-wise discount); older notes: the note's one %.
+  const rate = (l: { mrp: number; disc: number | null }) => ratePaise(l.mrp, l.disc ?? p.lineDiscPct ?? 0) / 100
   const lines = p.kind === 'return'
     ? `<table><thead><tr><th>Article</th><th>HSN</th><th class="r">MRP</th><th class="r">Rate</th><th class="r">Pairs</th><th class="r">Amount</th></tr></thead><tbody>
-      ${p.lines.map((l) => `<tr><td>${esc(l.artNumber)}</td><td>${esc(l.hsn ?? '')}</td><td class="r">${esc(l.mrp.toFixed(2))}</td><td class="r">${esc(rate(l.mrp).toFixed(2))}</td><td class="r">${l.qty}</td><td class="r">${esc((rate(l.mrp) * l.qty).toFixed(2))}</td></tr>`).join('')}
+      ${p.lines.map((l) => `<tr><td>${esc(l.artNumber)}</td><td>${esc(l.hsn ?? '')}</td><td class="r">${esc(l.mrp.toFixed(2))}</td><td class="r">${esc(rate(l).toFixed(2))}</td><td class="r">${l.qty}</td><td class="r">${esc((rate(l) * l.qty).toFixed(2))}</td></tr>`).join('')}
       </tbody></table>`
     : `<div class="box">${esc(p.reason)}${p.bill ? ` — against bill ${esc(p.bill.billNo)}` : ''}</div>`
   const rows = [
@@ -134,22 +132,4 @@ export async function printCreditNote(p: CreditNotePrint) {
     </tbody></table>
     <p style="margin-top:40px" class="r">Authorised signatory</p>`
   await fill(win, p.taxType === 'untaxed' ? 'CREDIT NOTE' : 'CREDIT NOTE (GST)', body)
-}
-
-/** A day's cash / bank slip: every line, reversed ones struck out, and the total. */
-export async function printSlip(v: SlipView) {
-  if (!v.slip) return
-  const win = openPrintWindow()
-  if (!win) return
-  const s = v.slip
-  const body = `
-    <p>Slip no. <b>${esc(s.slipNo)}</b> &nbsp; Date <b>${esc(dayText(s.slipDate))}</b> &nbsp; ${s.kind === 'cash' ? 'CASH' : `BANK: <b>${esc(s.bankName ?? '')}</b>`}</p>
-    <table><thead><tr><th>#</th><th>Party</th><th>How</th><th>Against bills</th><th class="r">Amount</th></tr></thead><tbody>
-    ${v.lines.map((l, i) => `<tr${l.status !== 'active' ? ' style="text-decoration:line-through;color:#888"' : ''}><td>${i + 1}</td><td>${esc(l.partyName)}${l.note ? `<br><span class="muted">${esc(l.note)}</span>` : ''}</td>
-      <td>${esc(l.mode.toUpperCase())}${l.chequeNo ? ` ${esc(l.chequeNo)}` : ''}${l.reference ? ` · ${esc(l.reference)}` : ''}</td>
-      <td>${esc(l.setAgainst.map((a) => a.refNo).join(', '))}${l.discountPaise ? ` (disc. ${esc(formatRs(l.discountPaise))})` : ''}</td>
-      <td class="r">${esc(formatRs(l.amountPaise))}</td></tr>`).join('')}
-    <tr><td colspan="4"><b>Total</b></td><td class="r"><b>${esc(formatRs(v.totalPaise))}</b></td></tr></tbody></table>
-    <p style="margin-top:40px" class="r">Checked by</p>`
-  await fill(win, s.kind === 'cash' ? 'CASH SLIP' : 'BANK SLIP', body)
 }

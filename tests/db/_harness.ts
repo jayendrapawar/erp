@@ -12,7 +12,9 @@ import { drizzle } from 'drizzle-orm/node-postgres'
 import * as schema from '../../lib/db/schema'
 import type { Db } from '../../lib/db/types'
 
-const PROTECTED_ENDPOINTS = ['ep-royal-tooth-b3ub6jie'] // production (identified 18 Nov 2026)
+// The LIVE database (Neon project green-brook-45938907, live from 14 Dec 2026). The old production
+// database ep-royal-tooth-b3ub6jie is the TEST database since 14 Dec 2026 (.env.local): tests may run there.
+const PROTECTED_ENDPOINTS = ['ep-fancy-feather-biuadaj5']
 
 export interface Harness { db: Db; pool: pg.Pool; schemaName: string; close(): Promise<void> }
 

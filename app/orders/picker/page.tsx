@@ -1,14 +1,7 @@
-import { requirePageUser } from '@/lib/authz'
-import { getPickerQueue } from '@/app/actions/orders'
-import { PickerDashboard } from './picker-dashboard'
+import { redirect } from 'next/navigation'
 
-export const metadata = { title: 'Picker — Orders & Billing | Shayona' }
-
-export default async function PickerPage() {
-  let currentPickerId = ''
-  const me = await requirePageUser({ anyRole: ['picker', 'admin'], elseTo: '/orders' })
-  currentPickerId = me.id
-
-  const queue = await getPickerQueue()
-  return <PickerDashboard queue={queue} currentPickerId={currentPickerId} />
+// No Picker screen any more (owner, 7 Dec 2026): pickers pick from the printed order and the biller
+// names them on the bill. Old links go to Orders (admins: the hub; pickers: their Home).
+export default function PickerPage() {
+  redirect('/orders')
 }

@@ -3,7 +3,8 @@
 import { useState, useTransition, useEffect, useRef, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { RolePill, fmt, PageHeader } from '../orders/_components/shared'
-import { updateUserRole } from '@/app/actions/users'
+import { Check, Pencil, X } from 'lucide-react'
+import { updateUserName, updateUserRole } from '@/app/actions/users'
 import type { AppRole } from '@/app/actions/users'
 import { VendorsTab } from './vendors-tab'
 import type { Vendor } from './vendors-tab'
@@ -13,9 +14,12 @@ import type { CatalogReviewItem } from '@/app/actions/articles'
 import type { MissingArticle } from '@/lib/catalog/missing-articles'
 import { SetsTab } from './sets-tab'
 import { BillTemplateTab } from './bill-template-tab'
+import { SettingsTab } from './settings-tab'
 import { BanksTab } from '@/components/master/banks-tab'
 import { SuppliersTab } from './suppliers-tab'
 import { AssortmentsTab } from './assortments-tab'
+import { DeliveryTab } from './delivery-tab'
+import type { DeliveryPartner } from '@/app/actions/delivery'
 import type { Assortment } from '@/lib/catalog/assortment-store'
 import type { Supplier } from '@/app/actions/suppliers'
 import { ROLE_LABELS, ROLES as ALL_ROLES } from '@/lib/permissions'
@@ -210,32 +214,104 @@ function RoleSelector({ userId, currentRoles, onChange, disabled }: RoleSelector
     </div>
   )
 }
+/** Name with a pencil: admins rename people here (Google gives the first name; it is never overwritten). */
+function NameEditor({ userId, name, onSaved }: { userId: string; name: string | null; onSaved: (userId: string, name: string) => void }) {
+  const [editing, setEditing] = useState(false)
+  const [value, setValue] = useState(name ?? '')
+  const [error, setError] = useState<string | null>(null)
+  const [saving, startSaving] = useTransition()
+
+  function open() { setValue(name ?? ''); setError(null); setEditing(true) }
+  function save() {
+    const next = value.replace(/\s+/g, ' ').trim()
+    if (!next) { setError('Enter a name.'); return }
+    if (next === (name ?? '')) { setEditing(false); return }
+    startSaving(async () => {
+      try {
+        const saved = await updateUserName(userId, next)
+        onSaved(userId, saved)
+        setEditing(false)
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Could not save the name.')
+      }
+    })
+  }
+
+  if (!editing) {
+    return (
+      <span className="inline-flex items-center gap-1.5">
+        <span>{name ?? '—'}</span>
+        <button type="button" onClick={open} aria-label={`Change name of ${name ?? 'this user'}`} title="Change name"
+          className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground">
+          <Pencil className="h-3.5 w-3.5" />
+        </button>
+      </span>
+    )
+  }
+  return (
+    <span className="inline-flex flex-col gap-1">
+      <span className="inline-flex items-center gap-1">
+        <input autoFocus value={value} maxLength={60} disabled={saving} aria-label="Name"
+          onChange={e => { setValue(e.target.value); setError(null) }}
+          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); save() } if (e.key === 'Escape') { e.preventDefault(); setEditing(false) } }}
+          className="h-8 w-44 rounded-md border border-border bg-background px-2 text-sm font-normal text-foreground" />
+        <button type="button" onClick={save} disabled={saving} aria-label="Save name" title="Save"
+          className="rounded p-1.5 text-emerald-600 hover:bg-muted disabled:opacity-50"><Check className="h-4 w-4" /></button>
+        <button type="button" onClick={() => setEditing(false)} disabled={saving} aria-label="Cancel" title="Cancel"
+          className="rounded p-1.5 text-muted-foreground hover:bg-muted disabled:opacity-50"><X className="h-4 w-4" /></button>
+      </span>
+      {error && <span className="text-xs font-normal text-red-500">{error}</span>}
+    </span>
+  )
+}
+
 interface Props {
-  users: { id: string; name: string | null; email: string; role: string | null; createdAt: Date }[]
+  users:{ id: string; name: string | null; email: string; role: string | null; createdAt: Date }[]
   currentUserId: string
-  vendors: Vendor[]
-  articles: Article[]
+  /** Streamed after the page (app/master/page.tsx): the tabs that need them wait for them. */
+  vendors: Promise<Vendor[]>
+  articles: Promise<Article[]>
   missingArticles: MissingArticle[]
   catalogReviewItems: CatalogReviewItem[]
   sets: OrderSet[]
   suppliers: Supplier[]
   assortments: Assortment[]
+  deliveryPartners: DeliveryPartner[]
   /** When true, only Vendors and Articles tabs are shown (hides Users tab) — used for accountant role */
   isAccountant?: boolean
 }
 
 const ROLES: AppRole[] = [...ALL_ROLES, 'user']
 /** Section names for the page title (computers hide the tab row; the sidebar lists the sections). */
-const MASTER_TAB_LABEL: Record<string, string> = { users: 'Users', vendors: 'Retailers', suppliers: 'Suppliers', articles: 'Articles', assortments: 'Assortments', sets: 'Sets', bill: 'Bill template', banks: 'Banks' }
+const MASTER_TAB_LABEL: Record<string, string> = { users: 'Users', vendors: 'Retailers', suppliers: 'Suppliers', articles: 'Articles', assortments: 'Assortments', sets: 'Sets', bill: 'Bill template', banks: 'Banks', delivery: 'Delivery partners', settings: 'Settings' }
 
-export function MasterDashboard({ users, currentUserId, vendors: initialVendors, articles: initialArticles, missingArticles, catalogReviewItems, sets: initialSets, suppliers, assortments, isAccountant = false }: Props) {
+export function MasterDashboard({ users, currentUserId, vendors: initialVendors, articles: initialArticles, missingArticles, catalogReviewItems, sets: initialSets, suppliers, assortments, deliveryPartners, isAccountant = false }: Props) {
   const [isPending, startTransition] = useTransition()
   const [userFilters, setUserFilters] = useState<FilterValues>({})
-  const [vendorList, setVendorList] = useState<Vendor[]>(initialVendors)
-  const [articleList, setArticleList] = useState<Article[]>(initialArticles)
+  // The two big lists arrive just after the page (audit PERF-03); until then their tabs show a placeholder.
+  const [vendorList, setVendorList] = useState<Vendor[] | null>(null)
+  const [articleList, setArticleList] = useState<Article[] | null>(null)
+  const [listError, setListError] = useState('')
+  useEffect(() => {
+    let live = true
+    const failed = () => { if (live) setListError('Could not load this list. Reload the page to try again.') }
+    initialVendors.then((v) => { if (live) setVendorList((cur) => cur ?? v) }, failed)
+    initialArticles.then((a) => { if (live) setArticleList((cur) => cur ?? a) }, failed)
+    return () => { live = false }
+  }, [initialVendors, initialArticles])
+  const listWait = listError
+    ? <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-900/20 dark:text-red-300">{listError}</p>
+    : <div className="space-y-3" aria-busy="true" aria-label="Loading">{Array.from({ length: 6 }, (_, i) => <div key={i} className="h-14 animate-pulse rounded-xl bg-muted" />)}</div>
   const [setList, setSetList] = useState<OrderSet[]>(initialSets)
+  const [partnerList, setPartnerList] = useState<DeliveryPartner[]>(deliveryPartners)
 
-  const filteredUsers = applyColumnFilters(users, USER_FILTERS, userFilters)
+  // Names just changed here show at once, before the page data refreshes.
+  const [renamed, setRenamed] = useState<Record<string, string>>({})
+  const userRows = users.map(u => (renamed[u.id] ? { ...u, name: renamed[u.id] } : u))
+  const filteredUsers = applyColumnFilters(userRows, USER_FILTERS, userFilters)
+  function handleNameSaved(userId: string, name: string) {
+    setRenamed(prev => ({ ...prev, [userId]: name }))
+  }
 
   function handleRoleChange(userId: string, role: string) {
     startTransition(async () => {
@@ -245,7 +321,7 @@ export function MasterDashboard({ users, currentUserId, vendors: initialVendors,
 
   const defaultTab = isAccountant ? 'vendors' : 'users'
   // Tab from the address (#articles) so the sidebar can open it; switching tabs updates the address.
-  const tabIds = isAccountant ? ['vendors', 'suppliers', 'articles', 'assortments', 'banks'] : ['users', 'vendors', 'suppliers', 'articles', 'assortments', 'sets', 'bill', 'banks']
+  const tabIds = isAccountant ? ['vendors', 'suppliers', 'articles', 'assortments', 'delivery', 'banks'] : ['users', 'vendors', 'suppliers', 'articles', 'assortments', 'delivery', 'sets', 'bill', 'banks', 'settings']
   const [tab, setTab] = useState(defaultTab)
   useEffect(() => {
     const read = () => {
@@ -300,13 +376,15 @@ export function MasterDashboard({ users, currentUserId, vendors: initialVendors,
             className="flex w-full mb-4 sm:mb-6 md:hidden"
           >
             {!isAccountant && <TabsTrigger value="users"    className="text-xs sm:text-sm">Users ({users.length})</TabsTrigger>}
-            <TabsTrigger value="vendors"  className="text-xs sm:text-sm">Retailers ({vendorList.length})</TabsTrigger>
+            <TabsTrigger value="vendors"  className="text-xs sm:text-sm">Retailers ({vendorList?.length ?? '…'})</TabsTrigger>
             <TabsTrigger value="suppliers" className="text-xs sm:text-sm">Suppliers ({suppliers.length})</TabsTrigger>
-            <TabsTrigger value="articles" className="text-xs sm:text-sm">Articles ({articleList.length})</TabsTrigger>
+            <TabsTrigger value="articles" className="text-xs sm:text-sm">Articles ({articleList?.length ?? '…'})</TabsTrigger>
             <TabsTrigger value="assortments" className="text-xs sm:text-sm">Assortments ({assortments.length})</TabsTrigger>
+            <TabsTrigger value="delivery" className="text-xs sm:text-sm">Delivery partners ({partnerList.length})</TabsTrigger>
             {isAdmin && <TabsTrigger value="sets" className="text-xs sm:text-sm">Sets ({setList.length})</TabsTrigger>}
             {isAdmin && <TabsTrigger value="bill" className="text-xs sm:text-sm">Bill template</TabsTrigger>}
             <TabsTrigger value="banks" className="text-xs sm:text-sm">Banks</TabsTrigger>
+            {isAdmin && <TabsTrigger value="settings" className="text-xs sm:text-sm">Settings</TabsTrigger>}
           </TabsList>
 
           {/* ── Users tab — hidden for accountant ── */}
@@ -327,7 +405,7 @@ export function MasterDashboard({ users, currentUserId, vendors: initialVendors,
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <p className="font-medium text-sm text-foreground">{u.name ?? '—'}</p>
+                        <p className="font-medium text-sm text-foreground"><NameEditor userId={u.id} name={u.name} onSaved={handleNameSaved} /></p>
                         {u.id === currentUserId && (
                           <span className="text-[10px] border-l-2 border-blue-400 pl-1.5 pr-1 py-px font-medium text-blue-500 dark:text-blue-400 tracking-wide">YOU</span>
                         )}
@@ -368,7 +446,7 @@ export function MasterDashboard({ users, currentUserId, vendors: initialVendors,
                     {filteredUsers.map(u => (
                       <tr key={u.id} data-list-row className="hover:bg-muted/30 transition-colors">
                         <td className="px-4 py-3 font-medium">
-                          {u.name ?? '—'}
+                          <NameEditor userId={u.id} name={u.name} onSaved={handleNameSaved} />
                           {u.id === currentUserId && (
                             <span className="ml-2 text-[10px] border-l-2 border-blue-400 pl-1.5 pr-1 py-px font-medium text-blue-500 dark:text-blue-400 tracking-wide">YOU</span>
                           )}
@@ -396,7 +474,7 @@ export function MasterDashboard({ users, currentUserId, vendors: initialVendors,
 
           {/* ── Vendors tab ── */}
           <TabsContent value="vendors">
-            <VendorsTab initialVendors={vendorList} onListChange={setVendorList} />
+            {vendorList ? <VendorsTab initialVendors={vendorList} onListChange={setVendorList} /> : listWait}
           </TabsContent>
 
           {/* ── Articles tab ── */}
@@ -405,11 +483,16 @@ export function MasterDashboard({ users, currentUserId, vendors: initialVendors,
           </TabsContent>
 
           <TabsContent value="articles">
-            <ArticlesTab initialArticles={articleList} initialMissingArticles={missingArticles} initialReviewItems={catalogReviewItems} canReviewCatalog={!isAccountant} onListChange={setArticleList} />
+            {articleList ? <ArticlesTab initialArticles={articleList} initialMissingArticles={missingArticles} initialReviewItems={catalogReviewItems} canReviewCatalog={!isAccountant} onListChange={setArticleList} /> : listWait}
           </TabsContent>
 
           <TabsContent value="assortments">
             <AssortmentsTab initialAssortments={assortments} canEdit />
+          </TabsContent>
+
+          {/* ── Delivery partners (admin, accountant): tempo drivers and their areas ── */}
+          <TabsContent value="delivery">
+            {vendorList ? <DeliveryTab partners={partnerList} onPartnersChange={setPartnerList} vendors={vendorList} onVendorsChange={setVendorList} /> : listWait}
           </TabsContent>
 
           {/* ── Sets tab (admin only) ── */}
@@ -428,6 +511,12 @@ export function MasterDashboard({ users, currentUserId, vendors: initialVendors,
           {isAdmin && (
             <TabsContent value="bill">
               <BillTemplateTab />
+            </TabsContent>
+          )}
+
+          {isAdmin && (
+            <TabsContent value="settings">
+              <SettingsTab />
             </TabsContent>
           )}
 

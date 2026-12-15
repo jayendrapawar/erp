@@ -1,7 +1,7 @@
 'use client'
 
 /**
- * useCatalogueCache — the article + retailer list for the admin Orders hub (Salesman, Biller tabs).
+ * useCatalogueCache — the article + retailer list for the Orders screens (salesman, biller; admin hub tabs).
  *
  * The list is large, so the browser keeps one copy (Cache API) and downloads it again only when the
  * catalogue version changed (lib/catalog/version.ts). The version comes with the tab's own data
@@ -9,8 +9,8 @@
  * refresh while it is open. (24 Nov 2026: before, a 30 min browser copy, a 5–30 min HTTP cache and
  * a 30 min service-worker copy all hid Master edits.)
  *
- * Pages that load the catalogue on the server (/orders, /orders/salesman, /orders/biller) pass it
- * straight to the dashboards and do not use this.
+ * Since 15 Dec 2026 (audit PERF-02) /orders, /orders/salesman and /orders/biller use it too
+ * (components/orders/with-catalogue.tsx): their pages send only the version, not the catalogue.
  */
 
 import { useState, useEffect } from 'react'
@@ -18,7 +18,8 @@ import type { CatalogueData } from '@/app/actions/catalogue'
 import { asSavedCatalogue, isCatalogue, needsDownload, type SavedCatalogue } from '@/lib/catalog/catalogue-copy'
 
 // Change the name when CatalogueData changes shape (public/sw.js keeps this one cache).
-const CACHE_NAME = 'shayona-order-catalogue-v1'
+// v2 (Dec 2026): colours carry their colour code (printed orders).
+const CACHE_NAME = 'shayona-order-catalogue-v2'
 const CACHE_KEY = '/__order-catalogue'
 const EMPTY: CatalogueData = { version: '', vendors: [], articles: [] }
 

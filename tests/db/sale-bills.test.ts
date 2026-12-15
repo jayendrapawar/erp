@@ -8,6 +8,7 @@ import { createHarness, harnessEnabled, type Harness } from './_harness'
 import { createDraft, generateDirectBill } from '../../lib/billing/bill-stock'
 import { billingPartyFor, cancelSaleBill, freezeSaleBill } from '../../lib/billing/sale-bill'
 import { computeBillTotals } from '../../lib/billing/bill-totals'
+import { openAdminBillEdit } from '../../lib/billing/admin-edit-bill'
 import type { Actor } from '../../lib/db/types'
 
 describe('sale bills and the party ledger (integration)', { skip: !harnessEnabled() && 'set TEST_DB_ENV_FILE=.env.local to run' }, () => {
@@ -126,10 +127,20 @@ describe('sale bills and the party ledger (integration)', { skip: !harnessEnable
     await assert.rejects(generateDirectBill(h.db, biller, d2, { manualLines: manual }, { walkIn: { name: ' ', paidMode: 'cash' }, ...picked }), /customer's name/)
     const walk = await generateDirectBill(h.db, biller, d2, { lineDiscPct: 30, manualLines: manual }, { walkIn: { name: 'Ramesh', phone: '98', paidMode: 'upi', discountPct: 10 }, ...picked })
     assert.deepEqual([walk.retailerId, walk.taxType, walk.totals.discountBp], [null, 'untaxed', 1000])
-    assert.match(walk.billNo, /^E\d+$/)
+    assert.match(walk.billNo, /^W\d+$/) // cash walk-in has its own counter, not Sai's (owner, 2 Dec 2026)
     const [sb] = await q<{ customerName: string; paidMode: string; retailerId: string | null }>(sql`SELECT "customerName", "paidMode", "retailerId" FROM sale_bills WHERE "orderId" = ${walk.id}`)
     assert.deepEqual(sb, { customerName: 'Ramesh', paidMode: 'upi', retailerId: null })
     assert.equal(await num(sql`SELECT count(*) FROM party_ledger_entries e JOIN sale_bills b ON b.id = e."saleBillId" WHERE b."orderId" = ${walk.id}`), 0)
+    assert.equal((await openAdminBillEdit(h.db, biller, walk.id)).bill.walkIn?.receivedRupees, null) // plain rounding: no amount received
+    // Amount received (owner, 10 Dec 2026): 2 × 168 = 336, 10 % off → 302.40; paid ₹300 → bill ₹300, round off −2.40.
+    const d3 = await createDraft(h.db, biller)
+    const recv = { walkIn: { name: 'Suresh', paidMode: 'cash' as const, discountPct: 10 }, ...picked }
+    await assert.rejects(generateDirectBill(h.db, biller, d3, { lineDiscPct: 30, manualLines: manual }, { ...recv, walkIn: { ...recv.walkIn, receivedRupees: 303 } }), /more than the bill/)
+    await assert.rejects(generateDirectBill(h.db, biller, d3, { lineDiscPct: 30, manualLines: manual }, { ...recv, walkIn: { ...recv.walkIn, receivedRupees: 250 } }), /10 %/)
+    const paid = await generateDirectBill(h.db, biller, d3, { lineDiscPct: 30, manualLines: manual }, { ...recv, walkIn: { ...recv.walkIn, receivedRupees: 300 } })
+    const [rb] = await q<{ grandTotalPaise: string; roundOffPaise: number }>(sql`SELECT "grandTotalPaise", "roundOffPaise" FROM sale_bills WHERE "orderId" = ${paid.id} AND status = 'active'`)
+    assert.deepEqual([Number(rb.grandTotalPaise), Number(rb.roundOffPaise)], [30000, -240])
+    assert.equal((await openAdminBillEdit(h.db, biller, paid.id)).bill.walkIn?.receivedRupees, 300) // back on the Edit bill screen
     await healthy()
   })
 

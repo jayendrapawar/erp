@@ -3,11 +3,17 @@
 // Warehouse Scanner: count a sealed carton at stocktake (lib/inventory/stocktake-carton.ts).
 // Shows the proposed pairs per size; the worker confirms it, chooses another, or types the pairs.
 // "Open — I'll scan its pairs": an open carton is not counted; its pairs are scanned one by one.
+// Article + colour not in the master (admins only): the card asks for its colour — one of the
+// article's colours without a colour code, or a new one — and, for a new code, its name and segment
+// (suggested from the code's last letter). Counting adds it to the master first (owner, 7 Dec 2026).
+// Everyone else (and a size not in the master): the carton is counted as waiting — its pairs go into
+// stock when an admin adds the article or size (owner, 9 Dec 2026; ask.waitFor says so).
+// Relaxo's box list of the carton uploaded (owner, 14 Dec 2026): its pairs per size are counted, no
+// assortment to choose; boxes of it already scanned or sold come off ("the carton adds N").
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { SEGMENTS, describeOnlyFor, formatSizes } from '@/lib/catalog/assortments'
-import type { AssortmentAnswer } from '@/lib/purchases/assortment-entry'
-import type { StocktakeCartonAsk } from '@/lib/inventory/stocktake-carton'
+import type { StocktakeAnswer, StocktakeCartonAsk } from '@/lib/inventory/stocktake-carton'
 
 const inputCls = 'rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring'
 
@@ -17,7 +23,7 @@ type Props = {
   waiting: number
   busy: boolean
   error: string
-  onCount: (answer: AssortmentAnswer) => void
+  onCount: (answer: StocktakeAnswer) => void
   onCancel: () => void
 }
 
@@ -27,22 +33,32 @@ export function StocktakeCartonCard({ ask, waiting, busy, error, onCount, onCanc
   const [segment, setSegment] = useState(ask.articleSegment ?? '')
   const [pairs, setPairs] = useState<Record<string, string>>(() => (single && ask.invoicePairs ? { [ask.sizes[0]]: String(ask.invoicePairs) } : {}))
   const total = useMemo(() => Object.values(pairs).reduce((n, v) => n + (Number(v) || 0), 0), [pairs])
-  // The suggested one first, then the invoice's pairs per carton.
-  const options = useMemo(() => [...ask.options].sort((a, b) =>
-    Number(b.id === ask.proposal?.id) - Number(a.id === ask.proposal?.id)
-    || Number(b.packing === ask.invoicePairs) - Number(a.packing === ask.invoicePairs)), [ask])
+  // The suggested one first. (When invoices show the pairs per carton, only assortments with that many come.)
+  const options = useMemo(() => [...ask.options].sort((a, b) => Number(b.id === ask.proposal?.id) - Number(a.id === ask.proposal?.id)), [ask])
   const chosen = typeof choice === 'number' ? ask.options.find((o) => o.id === choice) ?? null : null
   const typedOk = total > 0 && (ask.invoicePairs == null || total === ask.invoicePairs) && (single || Boolean(segment))
-  const ready = !busy && (chosen != null || (choice === 'new' && typedOk))
-  const countPairs = chosen ? chosen.packing : total
+  // Not in the master: which colour (a code-pending one, or a new name), and for a new code its name + segment.
+  const na = ask.newArticle
+  const [pending, setPending] = useState<number | 'other' | null>(na && !na.pendingColours.length ? 'other' : null)
+  const [colour, setColour] = useState('')
+  const [name, setName] = useState('')
+  const [artSegment, setArtSegment] = useState(na?.segment ?? '')
+  const articleOk = !na || ((typeof pending === 'number' || (pending === 'other' && colour.trim().length > 0)) && (na.codeKnown || (name.trim().length > 0 && Boolean(artSegment))))
+  const list = ask.relaxo?.usable ? ask.relaxo : null
+  const [useList, setUseList] = useState(list != null)
+  const fromList = useList && list != null
+  const ready = !busy && articleOk && (fromList || chosen != null || (choice === 'new' && typedOk))
+  const countPairs = fromList ? list.pairs - list.out : chosen ? chosen.packing : total
   // On a phone the card can open under the bottom menu bar: bring its Sealed / Open buttons into view.
   const actionsRef = useRef<HTMLDivElement>(null)
   useEffect(() => { actionsRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) }, [])
 
   function count() {
     if (!ready) return
-    if (chosen) onCount({ assortmentId: chosen.id, addArticle: !chosen.covers })
-    else onCount({ newAssortment: { segment, sizes: ask.sizes.map((s) => ({ size: s, pairs: Number(pairs[s]) || 0 })).filter((s) => s.pairs > 0) } })
+    const newArticle = na ? (typeof pending === 'number' ? { pendingId: pending } : { colour: colour.trim(), name: na.codeKnown ? null : name.trim(), segment: na.codeKnown ? null : artSegment }) : null
+    if (fromList) onCount({ fromList: true, newArticle })
+    else if (chosen) onCount({ assortmentId: chosen.id, addArticle: !chosen.covers, newArticle })
+    else onCount({ newAssortment: { segment, sizes: ask.sizes.map((s) => ({ size: s, pairs: Number(pairs[s]) || 0 })).filter((s) => s.pairs > 0) }, newArticle })
   }
 
   return (
@@ -57,7 +73,67 @@ export function StocktakeCartonCard({ ask, waiting, busy, error, onCount, onCanc
         {ask.warnings.map((w) => <p key={w} className="mt-1 text-xs text-amber-700 dark:text-amber-400">{w}</p>)}
       </div>
 
-      <div className="space-y-1.5">
+      {ask.waitFor && (
+        <p className="rounded-lg border border-amber-500/60 bg-background p-3 text-xs font-medium text-amber-800 dark:text-amber-300">{ask.waitFor}</p>
+      )}
+
+      {na && (
+        <div className="space-y-2 rounded-lg border border-amber-500/60 bg-background p-3">
+          <p className="text-xs font-semibold text-amber-700 dark:text-amber-400" data-no-translate>
+            {na.codeKnown ? `${ask.colourCode} is a new colour of ${ask.articleCode} — it is added to the article master when you count` : `${ask.articleCode} ${ask.colourCode} is not in the article master — it is added when you count`}
+          </p>
+          {!na.codeKnown && (
+            <>
+              <label className="block text-xs">
+                <span className="mb-1 block font-medium">Article name</span>
+                <input value={name} onChange={(e) => setName(e.target.value)} disabled={busy} className={`${inputCls} w-full`} placeholder="As on the price list" aria-label="Article name" />
+              </label>
+              <label className="block text-xs">
+                <span className="mb-1 block font-medium">Segment</span>
+                <select value={artSegment} onChange={(e) => setArtSegment(e.target.value)} disabled={busy} className={`${inputCls} w-full`}>
+                  <option value="">Choose…</option>
+                  {SEGMENTS.map((s) => <option key={s} value={s}>{s}</option>)}
+                </select>
+                {na.segmentFromCode && artSegment === na.segment && <span className="mt-0.5 block text-[11px] text-muted-foreground" data-no-translate>{`From the code (${ask.articleCode.slice(-1)} = ${na.segment}); assortments below are suggested for it.`}</span>}
+              </label>
+            </>
+          )}
+          <p className="text-xs font-medium">Which colour is this carton?</p>
+          {na.pendingColours.map((c) => (
+            <label key={c.id} className={`flex items-center gap-2 rounded-lg border p-2 text-xs ${pending === c.id ? 'border-foreground' : 'border-border'}`}>
+              <input type="radio" name="carton-colour" checked={pending === c.id} onChange={() => setPending(c.id)} disabled={busy} />
+              <span><span className="font-semibold" data-no-translate>{c.color}</span><span className="ml-1.5 text-muted-foreground">no colour code yet</span></span>
+            </label>
+          ))}
+          {na.pendingColours.length > 0 && (
+            <label className="flex items-center gap-2 px-2 text-xs">
+              <input type="radio" name="carton-colour" checked={pending === 'other'} onChange={() => setPending('other')} disabled={busy} />
+              <span>Another colour</span>
+            </label>
+          )}
+          {pending === 'other' && (
+            <input value={colour} onChange={(e) => setColour(e.target.value)} disabled={busy} className={`${inputCls} w-full`} placeholder="Colour name, e.g. Mallard Grey Honey" aria-label="Colour name" />
+          )}
+        </div>
+      )}
+
+      {list && (
+        <div className={`space-y-1.5 rounded-lg border p-3 ${fromList ? 'border-green-600/60 bg-background' : 'border-border'}`}>
+          <p className="text-xs font-semibold text-green-700 dark:text-green-400">Relaxo&apos;s list of this carton</p>
+          <p className="font-mono text-sm font-semibold" data-no-translate>{formatSizes(list.sizes)}<span className="ml-1.5 font-sans">{`${list.pairs} pairs`}</span></p>
+          {list.out > 0 && (
+            <p className="text-xs text-amber-700 dark:text-amber-400">{`${list.out} of these pairs are already scanned or sold — the carton adds ${list.pairs - list.out}.`}</p>
+          )}
+          <button type="button" onClick={() => setUseList((v) => !v)} disabled={busy} className="text-xs font-medium underline underline-offset-2">
+            {fromList ? 'The carton does not match this list — count it another way' : 'Use Relaxo\'s list'}
+          </button>
+        </div>
+      )}
+      {ask.relaxo && !ask.relaxo.usable && ask.relaxo.note && (
+        <p className="rounded-lg border border-amber-500/60 bg-background p-3 text-xs text-amber-800 dark:text-amber-300">{ask.relaxo.note}</p>
+      )}
+
+      {!fromList && <div className="space-y-1.5">
         {!single && <p className="text-sm font-medium">{ask.options.length ? 'Pairs in each size — check against the carton' : 'Pairs in each size'}</p>}
         {ask.options.length > 0 && !single && !ask.proposal && <p className="text-xs text-amber-700 dark:text-amber-400">More than one assortment fits. Choose the one in this carton.</p>}
         {!single && options.map((o) => (
@@ -68,7 +144,7 @@ export function StocktakeCartonCard({ ask, waiting, busy, error, onCount, onCanc
               <span className="ml-1.5 font-semibold">{`${o.packing} pairs`}</span>
               <span className="ml-1.5 text-muted-foreground">{o.segment}</span>
               {o.id === ask.proposal?.id && <span className="ml-1.5 rounded bg-green-100 px-1 py-px text-[10px] font-semibold text-green-800 dark:bg-green-900/40 dark:text-green-300">Suggested</span>}
-              {ask.invoicePairs != null && o.packing !== ask.invoicePairs && <span className="block text-[11px] text-amber-700 dark:text-amber-400">{`Invoices show ${ask.invoicePairs} pairs for this carton`}</span>}
+              {o.id === ask.lastUsedId && <span className="ml-1.5 text-[11px] text-green-700 dark:text-green-400">used last time for this article</span>}
               {o.onlyFor && (
                 <span className={`block text-[11px] ${o.covers ? 'text-muted-foreground' : 'text-amber-700 dark:text-amber-400'}`} data-no-translate>
                   {o.covers ? `Only for ${describeOnlyFor(o.onlyFor)}` : `Only for ${describeOnlyFor(o.onlyFor)} — choosing it uses it for ${ask.articleCode} too`}
@@ -111,12 +187,12 @@ export function StocktakeCartonCard({ ask, waiting, busy, error, onCount, onCanc
             </p>
           </div>
         )}
-      </div>
+      </div>}
 
       {error && <p role="alert" className="rounded-lg bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950/30 dark:text-red-300">{error}</p>}
       <div ref={actionsRef} className="flex scroll-mb-[calc(5rem+env(safe-area-inset-bottom))] flex-col gap-2 sm:flex-row">
         <button data-primary onClick={count} disabled={!ready} className="flex-1 rounded-lg bg-foreground px-3 py-3 text-sm font-semibold text-background hover:opacity-90 disabled:opacity-50">
-          {busy ? 'Saving…' : countPairs > 0 ? `Sealed — count +${countPairs} pairs` : 'Sealed — count it'}
+          {busy ? 'Saving…' : countPairs > 0 ? `Sealed — count +${countPairs} pairs${fromList ? ' (Relaxo list)' : ''}${ask.waitFor ? ' (waits for master)' : ''}` : 'Sealed — count it'}
         </button>
         <button type="button" onClick={onCancel} disabled={busy} className="flex-1 rounded-lg border border-border px-3 py-3 text-sm font-semibold hover:bg-muted disabled:opacity-50">
           Open — I&apos;ll scan its pairs

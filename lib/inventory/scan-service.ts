@@ -17,13 +17,15 @@
 
 import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm'
 import { articleMrps, articles, scanEvents, stockMovements, type ScanEvent, type ScanResolution } from '@/lib/db/schema'
-import type { Actor, DbOrTx } from '@/lib/db/types'
+import type { Actor, DbOrTx, Tx } from '@/lib/db/types'
 import { audit } from '@/lib/audit'
 import { normalizeArticleValue } from '@/lib/article-utils'
 import { flattenFields, parseQr, type QrParseResult } from '@/lib/qr/parser'
 import { mainLocationId, postMovement, reverseMovement } from './ledger'
 import { bumpCatalogueVersion } from '@/lib/catalog/version'
 import { sessionStamp } from './stocktake-sessions'
+import { postWaitingCartons } from './waiting-cartons'
+import { listedCarton, settleFixes } from './carton-list-settle'
 
 const NORM = (col: unknown) => sql`upper(regexp_replace(btrim(${col}), '\\s+', ' ', 'g'))`
 
@@ -69,7 +71,8 @@ export interface BoxScanInput {
 }
 
 export type BoxScanOutcome =
-  | { status: 'saved'; event: ScanEvent; replay: boolean }
+  /** fromCarton: the box is in a counted carton (Relaxo list): its pair moved out of carton stock. */
+  | { status: 'saved'; event: ScanEvent; replay: boolean; fromCarton?: boolean }
   | { status: 'duplicate'; original: { id: number; userName: string; createdAt: Date } }
   | { status: 'rejected'; reason: 'carton' | 'unrecognised' | 'invalid'; message: string; parse: QrParseResult }
 
@@ -147,7 +150,10 @@ export async function recordBoxScan(db: DbOrTx, actor: Actor, input: BoxScanInpu
     const event = inserted[0]
     if (event.resolution === 'resolved') await postScanMovement(tx, event, actor.id)
     if (parse.fields.mrp && art) await rememberMrp(tx, art, parse.fields.mrp.value, parse.fields.mfgYear?.value, parse.fields.mfgMonth?.value)
-    return { status: 'saved', event, replay: false } as const
+    // Relaxo list (owner, 14 Dec 2026): a box of a counted carton moves carton → scanned, so it is not
+    // counted twice. Only when Relaxo's list says so — never on a guess (owner, 9 Dec 2026).
+    const fromCarton = await settleListedBox(tx, actor, event, 'Relaxo carton list: box scanned')
+    return { status: 'saved', event, replay: false, fromCarton } as const
   })
 }
 
@@ -224,6 +230,15 @@ async function findByClientEvent(db: DbOrTx, clientEventId: string): Promise<Sca
   return row
 }
 
+/** Settle the Relaxo-listed carton of a box scan, if any. True when a pair came off the carton. */
+async function settleListedBox(tx: Tx, actor: Actor, event: ScanEvent, reason: string): Promise<boolean> {
+  if (!event.dedupeKey || event.entryType !== 'scan') return false
+  const c = await listedCarton(tx, event.dedupeKey)
+  if (!c) return false
+  const r = await settleFixes(tx, actor, c.cartonKey, reason, { boxId: c.id })
+  return r.moves.some((m) => m.provenance === 'carton' && m.qty < 0)
+}
+
 function postKey(eventId: number) { return `scan_event:${eventId}:post` }
 
 function fromCartonKey(eventId: number) { return `scan_event:${eventId}:from_carton` }
@@ -231,19 +246,11 @@ function fromCartonKey(eventId: number) { return `scan_event:${eventId}:from_car
 async function postScanMovement(db: DbOrTx, event: ScanEvent, userId: string | null) {
   if (!event.skuId) return
   const legacy = event.source === 'legacy_import'
-  if (event.entryType === 'scan' && !legacy) {
-    // Same per-SKU lock as corrections, billing and carton receiving.
-    await db.execute(sql`SELECT pg_advisory_xact_lock(7301, ${event.skuId})`)
-    const carton = await db.execute<{ q: number }>(sql`
-      SELECT quantity AS q FROM stock_balances WHERE "skuId" = ${event.skuId} AND "locationId" = ${event.locationId} AND provenance = 'carton'`)
-    if (Number(carton.rows[0]?.q ?? 0) >= event.quantity) {
-      await postMovement(db, {
-        skuId: event.skuId, locationId: event.locationId, provenance: 'carton', quantity: -event.quantity,
-        movementType: 'provenance_transfer', sourceType: 'scan_event', sourceId: event.id,
-        idempotencyKey: fromCartonKey(event.id), userId, reason: 'box scanned from a received carton',
-      })
-    }
-  }
+  // A box scan always adds its pair. Until 9 Dec 2026 a scan also took one pair off carton stock
+  // whenever any carton stock of that SKU existed ("Box from carton") — a guess the app cannot make:
+  // the box may be loose shelf stock. Owner: never reduce stock on a guess; repeats from opened
+  // cartons get sorted out once Relaxo gives per-pair codes. Old from-carton lines are still
+  // reversed when their scan is undone (voidScanEvent).
   await postMovement(db, {
     skuId: event.skuId,
     locationId: event.locationId,
@@ -272,8 +279,11 @@ async function rememberMrp(db: DbOrTx, articleCode: string, mrp: number, mfgYear
 
 // ── Resolving missing-article scans after the master is fixed ──────────────
 
-/** Re-resolve active unresolved scans for one article code + colour and post their stock. */
-export async function resolvePendingScans(db: DbOrTx, actor: Actor, articleCode: string, colourCode: string): Promise<{ resolved: number; stillMissing: number }> {
+/**
+ * Re-resolve active unresolved scans for one article code + colour and post their stock. Stocktake
+ * cartons that were waiting for this article are posted too (waiting-cartons.ts, same transaction).
+ */
+export async function resolvePendingScans(db: DbOrTx, actor: Actor, articleCode: string, colourCode: string): Promise<{ resolved: number; stillMissing: number; cartonsPosted: number }> {
   const code = normalizeArticleValue(articleCode)
   const colour = normalizeArticleValue(colourCode)
   return db.transaction(async (tx) => {
@@ -294,7 +304,8 @@ export async function resolvePendingScans(db: DbOrTx, actor: Actor, articleCode:
     }
     if (resolved) await audit(tx, { actor, action: 'scan.resolved_after_link', entityType: 'article_code', entityId: `${code}|${colour}`, after: { resolved } })
     const stillMissing = pending.length - resolved
-    return { resolved, stillMissing }
+    const cartons = await postWaitingCartons(tx, actor, code, colour)
+    return { resolved, stillMissing, cartonsPosted: cartons.posted }
   })
 }
 
@@ -334,6 +345,8 @@ export async function voidScanEvent(
     // The box goes back to carton stock if it had come out of it.
     const [fromCarton] = await tx.select({ id: stockMovements.id }).from(stockMovements).where(eq(stockMovements.idempotencyKey, fromCartonKey(ev.id))).limit(1)
     if (fromCarton) await reverseMovement(tx, fromCarton.id, { idempotencyKey: `scan_event:${ev.id}:void_from_carton`, userId: actor.id, reason })
+    // A box of a Relaxo-listed carton goes back into carton stock.
+    await settleListedBox(tx, actor, ev, `Relaxo carton list: box scan undone (${reason})`)
     await audit(tx, { actor, action: 'scan.voided', entityType: 'scan_event', entityId: ev.id, before: { status: 'active' }, after: { status: 'voided', reversed }, reason })
 
     let articleDeactivated: { articleId: number; artCode: string; colorCode: string } | undefined

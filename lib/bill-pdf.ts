@@ -7,12 +7,12 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFPage } from 'pdf-lib'
 import { amountInWords, type MrpLine } from './bill-html'
 import { amountsFromLines, rupees, type BillAmounts } from './billing/bill-amounts'
-import { ratePaise } from './billing/bill-totals'
+import { hasItemDiscounts, lineDiscOf, ratePaise } from './billing/bill-totals'
 import { DEFAULT_UPI_QR } from './bill-default-qr'
-import { normalizeBillTemplate, type BillTemplate } from './bill-template'
+import { normalizeBillTemplate, templateForBill, type BillTemplate } from './bill-template'
 
 export interface BillPdfInput {
-  vendor: { name: string; phone?: string | null; address?: string | null }
+  vendor: { name: string; phone?: string | null; address?: string | null; gstin?: string | null }
   order: { orderNumber: string; billedAt?: Date | string | null }
   lines: MrpLine[]
   lineDiscPct: number
@@ -58,7 +58,7 @@ function dataUrlBytes(url: string): { type: 'png' | 'jpg'; bytes: Uint8Array } |
 }
 
 export async function buildBillPdf(input: BillPdfInput): Promise<Uint8Array> {
-  const t = normalizeBillTemplate(input.template)
+  const t = templateForBill(normalizeBillTemplate(input.template), input.amounts) // Sai bills print the Sai name
   const doc = await PDFDocument.create()
   doc.setTitle(`Bill ${input.order.orderNumber}`)
   doc.setAuthor(t.shopName)
@@ -73,6 +73,7 @@ export async function buildBillPdf(input: BillPdfInput): Promise<Uint8Array> {
 
   const A = input.amounts ?? amountsFromLines(input.lines, input.lineDiscPct, 'intra_state')
   const untaxed = A.taxType === 'untaxed'
+  const partyGstin = untaxed ? '' : (input.vendor.gstin ?? '').trim().toUpperCase()
   const net = rupees(A.grandTotalPaise)
   const pctTxt = (p: number) => String(Number(p.toFixed(2)))
   const when = input.order.billedAt ? new Date(input.order.billedAt) : new Date()
@@ -90,7 +91,9 @@ export async function buildBillPdf(input: BillPdfInput): Promise<Uint8Array> {
 
   // Table columns (right edges for numbers)
   const W = A4.w - 2 * M
-  const col = { n: M + 4, art: M + 30, hsn: M + W * 0.30, mrpR: M + W * 0.58, qtyC: M + W * 0.66, rateR: M + W * 0.80, amtR: A4.w - M - 4 }
+  const col = { n: M + 4, art: M + 30, hsn: M + W * 0.30, discR: M + W * 0.47, mrpR: M + W * 0.58, qtyC: M + W * 0.66, rateR: M + W * 0.80, amtR: A4.w - M - 4 }
+  // Rows at different discounts (item-wise, owner 2 Dec 2026): a DISC column shows each row's.
+  const itemDisc = hasItemDiscounts(input.lines, input.lineDiscPct)
 
   /** Header, party, column headings. Returns the y where table rows start. */
   /** With a null page it only measures. */
@@ -109,8 +112,11 @@ export async function buildBillPdf(input: BillPdfInput): Promise<Uint8Array> {
     // party
     text(pg, 'BILL TO', M, y - 12, 7, bold, GREY)
     text(pg, `${A.walkIn ? '' : 'M/s. '}${input.vendor.name}`, M, y - 25, 11, bold)
+    // The party's GSTIN, bold, before phone and address (GST bills only, as on the printed bill).
+    let sx = M
+    if (partyGstin) { const g = `GSTIN ${partyGstin}`; text(pg, g, sx, y - 37, 8, bold); sx += bold.widthOfTextAtSize(clean(g), 8) + 10 }
     const sub = [input.vendor.phone, input.vendor.address].filter(Boolean).join('  -  ')
-    if (sub) text(pg, sub.slice(0, 110), M, y - 37, 8, font, GREY)
+    if (sub) text(pg, sub.slice(0, partyGstin ? 80 : 110), sx, y - 37, 8, font, GREY)
     right(pg, 'PAIRS', A4.w - M, y - 12, 7, bold, GREY)
     right(pg, String(A.totalQty), A4.w - M, y - 26, 12, bold)
     y -= 44
@@ -122,6 +128,7 @@ export async function buildBillPdf(input: BillPdfInput): Promise<Uint8Array> {
     text(pg, 'ARTICLE', col.art, y, 7.5, bold, GREY)
     text(pg, 'HSN', col.hsn, y, 7.5, bold, GREY)
     right(pg, 'MRP', col.mrpR, y, 7.5, bold, GREY)
+    if (itemDisc) right(pg, 'DISC', col.discR, y, 7.5, bold, GREY)
     center(pg, 'QTY', col.qtyC, y, 7.5, bold, GREY)
     right(pg, 'RATE', col.rateR, y, 7.5, bold, GREY)
     right(pg, 'AMOUNT', col.amtR, y, 7.5, bold, GREY)
@@ -151,18 +158,18 @@ export async function buildBillPdf(input: BillPdfInput): Promise<Uint8Array> {
   }
 
   let n = 0
-  let prevArt = ''
   pages.forEach((rows, p) => {
     const pg = doc.addPage([A4.w, A4.h])
     let y = drawTop(pg, p + 1, pages.length)
-    rows.forEach((l, j) => {
+    rows.forEach((l) => {
       n++
-      const rate = ratePaise(l.mrp, input.lineDiscPct) / 100 // exactly the rate the totals use
+      const d = lineDiscOf(l, input.lineDiscPct)
+      const rate = ratePaise(l.mrp, d) / 100 // exactly the rate the totals use
+      if (itemDisc) right(pg, `${Number(d.toFixed(2))}%`, col.discR, y + 4, 9)
       y -= ROW
       text(pg, String(n), col.n, y + 4, 8.5, font, GREY)
-      if (l.artNumber !== prevArt || j === 0) text(pg, l.artNumber, col.art, y + 4, 9, bold)
+      text(pg, l.artNumber, col.art, y + 4, 9, bold) // on every row, also another MRP of the same article (owner, 14 Dec 2026)
       if (l.hsn) text(pg, l.hsn, col.hsn, y + 4, 8.5, font, GREY)
-      prevArt = l.artNumber
       right(pg, l.mrp > 0 ? money(l.mrp) : '-', col.mrpR, y + 4, 9)
       center(pg, String(l.qty), col.qtyC, y + 4, 10, bold)
       right(pg, money(rate), col.rateR, y + 4, 9)
@@ -177,7 +184,7 @@ export async function buildBillPdf(input: BillPdfInput): Promise<Uint8Array> {
     hline(pg, y + 12, 1, INK)
     text(pg, 'Total', col.art, y, 9.5, bold)
     center(pg, String(A.totalQty), col.qtyC, y, 10, bold)
-    right(pg, `Disc ${input.lineDiscPct}%`, col.rateR, y, 9, bold)
+    if (!itemDisc) right(pg, `Disc ${input.lineDiscPct}%`, col.rateR, y, 9, bold)
     right(pg, money(rupees(A.grossPaise)), col.amtR, y, 9.5, bold)
 
     // Footer block anchored at the bottom

@@ -7,9 +7,11 @@ import { useCatalogueCache } from '@/lib/use-catalogue-cache'
 import { PageNav } from '@/components/page-nav'
 import { AdminDashboard } from './admin-dashboard'
 import { SalesmanDashboard } from '../salesman/salesman-dashboard'
-import { PickerDashboard } from '../picker/picker-dashboard'
 import { BillerDashboard } from '../biller/biller-dashboard'
 import { DispatcherDashboard } from '../dispatcher/dispatcher-dashboard'
+import { PickedPairs } from './picked-pairs'
+import { hasPermission, type Role } from '@/lib/permissions'
+import type { DeliveryDriver, DispatchOrder } from '@/lib/delivery/queue'
 import { ProcurementSummary } from './procurement-summary'
 import type { ProcurementRow } from '@/app/actions/orders'
 import type { CatalogueData } from '@/app/actions/catalogue'
@@ -41,29 +43,6 @@ interface SalesmanOrder {
   updatedAt: Date
 }
 
-interface QueueItem {
-  totalPairs: number
-  packedPairs: number
-  id: number
-  orderNumber: string
-  shopkeeperName: string
-  status: string
-  orderedAt: Date
-  pickerId: string | null
-}
-
-interface DispatchOrder {
-  id: number
-  orderNumber: string
-  shopkeeperName: string
-  shopkeeperPhone: string | null
-  shopkeeperAddress: string | null
-  status: string
-  packedAt: Date | null
-  totalBundles: number | null
-  dispatcherId: string | null
-}
-
 interface Picker {
   id: string
   name: string | null
@@ -87,9 +66,8 @@ interface Props {
 type TabData = {
   overview: Props['overview']
   salesman: { salesmanOrders: SalesmanOrder[]; sets: OrderSet[]; pickers_list: { id: string; name: string | null }[]; catalogueVersion: string }
-  picker: { pickerQueue: QueueItem[] }
   biller: { billerOrders: any[]; billingVendors: BillingVendor[]; pickers: { id: string; name: string | null }[]; catalogueVersion: string }
-  dispatcher: { dispatchOrders: DispatchOrder[] }
+  dispatcher: { dispatchOrders: DispatchOrder[]; drivers: DeliveryDriver[] }
   procurement: { procurementRows: ProcurementRow[] }
 }
 type TabName = keyof TabData
@@ -241,22 +219,15 @@ export function AdminHub({
 
   const { stats, allOrders, pickers } = data.overview ?? overview
 
-  // Shared picker assignment map — owned here so Overview + Picker tab stay in sync
-  const [sharedPickerMap, setSharedPickerMap] = useState<Record<number, string>>(() =>
+  // Who picked each order (shown on Overview; the biller names the picker on the bill).
+  const [sharedPickerMap] = useState<Record<number, string>>(() =>
     Object.fromEntries(allOrders.filter(o => o.pickerId).map(o => [o.id, o.pickerId!]))
   )
 
-  const handlePickerChange = useCallback((orderId: number, pickerId: string | null) => {
-    setSharedPickerMap(prev => {
-      const next = { ...prev }
-      if (pickerId) next[orderId] = pickerId
-      else delete next[orderId]
-      return next
-    })
-  }, [])
-
-  // For accountants: show picker/biller/dispatcher tabs only if those roles are explicitly assigned
-  const showPicker     = !isAccountant || userRoles.includes('picker')
+  // For accountants: show biller/dispatcher tabs only if those roles are explicitly assigned.
+  // Picker tab (owner, 10 Dec 2026): only the pairs each picker picked (no packing queue, no assign);
+  // for whoever may see Reports → Pickers (admin, accountant). It loads its own data (/api/reports).
+  const showPicker     = hasPermission(userRoles as Role[], 'reports.pickers')
   const showBiller     = !isAccountant || userRoles.includes('biller')
   const showDispatcher = !isAccountant || userRoles.includes('dispatcher')
 
@@ -297,11 +268,12 @@ export function AdminHub({
     activeTabRef.current = activeTab
     if (activeTab === 'overview' && !leftOverview.current) return // the page's own copy is fresh
     leftOverview.current = true
+    if (activeTab === 'picker') return // the Picker tab loads its own figures
     void fetchTab(activeTab as TabName)
   }, [activeTab, fetchTab])
 
   // Embedded dashboards' refresh (salesman's 30 s auto-refresh) refetches only the open tab.
-  const refreshOpenTab = useCallback(() => { void fetchTab(activeTabRef.current as TabName) }, [fetchTab])
+  const refreshOpenTab = useCallback(() => { if (activeTabRef.current !== 'picker') void fetchTab(activeTabRef.current as TabName) }, [fetchTab])
 
   /** The tab's data, or a skeleton / error with retry until it arrives. */
   function tabBody<T extends TabName>(tab: T, render: (d: TabData[T]) => React.ReactNode) {
@@ -350,7 +322,6 @@ export function AdminHub({
             embedded
             readOnly={isAccountant}
             pickerMapOverride={sharedPickerMap}
-            onPickerChange={handlePickerChange}
           />
         )}
 
@@ -361,28 +332,21 @@ export function AdminHub({
           )}</WithCatalogue>
         ))}
 
-        {showPicker && activeTab === 'picker' && tabBody('picker', d => (
-          <PickerDashboard
-            queue={d.pickerQueue}
-            currentPickerId={adminId}
-            embedded
-            onPickerChange={handlePickerChange}
-          />
-        ))}
+        {showPicker && activeTab === 'picker' && <PickedPairs />}
 
         {/* Biller stays mounted once loaded (its scanner keeps its state when another tab is open). */}
         {showBiller && (data.biller || activeTab === 'biller') && (
           <div className={activeTab === 'biller' ? '' : 'hidden'}>
             {tabBody('biller', d => (
               <WithCatalogue version={d.catalogueVersion}>{catalogue => (
-                <BillerDashboard orders={d.billerOrders} currentBillerId={adminId} vendors={d.billingVendors} articles={catalogue.articles.map(a => a.artNumber)} pickers={d.pickers} embedded />
+                <BillerDashboard orders={d.billerOrders} currentBillerId={adminId} vendors={d.billingVendors} articles={catalogue.articles.map(a => a.artNumber)} pickers={d.pickers} embedded adminEdit />
               )}</WithCatalogue>
             ))}
           </div>
         )}
 
         {showDispatcher && activeTab === 'dispatcher' && tabBody('dispatcher', d => (
-          <DispatcherDashboard orders={d.dispatchOrders} currentDispatcherId={adminId} embedded />
+          <DispatcherDashboard orders={d.dispatchOrders} drivers={d.drivers} currentDispatcherId={adminId} embedded />
         ))}
 
         {activeTab === 'procurement' && (
