@@ -14,7 +14,7 @@
 import { sql } from 'drizzle-orm'
 import type { Actor, Db, DbOrTx } from '@/lib/db/types'
 import { audit } from '@/lib/audit'
-import { SETTING_MESSAGES, SETTING_WA_STATUS, normalizeMessageSettings } from '@/lib/settings/messages'
+import { SETTING_WA_STATUS } from '@/lib/settings/messages'
 import { buildStockPhotoList } from './list'
 export type { WaGroup } from './model'
 import {
@@ -148,8 +148,6 @@ export interface PhotoPanel {
   connected: boolean
   /** When the office PC last reported its WhatsApp state to this site (null = never). */
   heardAt: string | null
-  /** The PC's sending hours, India time (Master → Settings): from:00 up to to:00. */
-  hours: { from: number; to: number }
   runs: PhotoRuns
   request: PhotoRequest | null
   /** What the PC finished last (null = nothing yet on this site). */
@@ -162,22 +160,19 @@ export interface PhotoPanel {
 
 /** The office-PC part of the Stock photos screen. 1 query. */
 export async function loadPhotoPanel(db: DbOrTx): Promise<Omit<PhotoPanel, 'live'>> {
-  const r = (await db.execute<{ settings: unknown; savedByName: string | null; savedAt: string | null; status: unknown; runs: unknown; request: unknown; last: unknown; messages: unknown }>(sql`
+  const r = (await db.execute<{ settings: unknown; savedByName: string | null; savedAt: string | null; status: unknown; runs: unknown; request: unknown; last: unknown }>(sql`
     SELECT s.value AS settings, s."updatedByName" AS "savedByName", s."updatedAt" AS "savedAt",
            (SELECT value FROM app_settings WHERE key = ${SETTING_WA_STATUS}) AS status,
            (SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS_RUNS}) AS runs,
            (SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS_REQUEST}) AS request,
-           (SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS_LAST}) AS last,
-           (SELECT value FROM app_settings WHERE key = ${SETTING_MESSAGES}) AS messages
+           (SELECT value FROM app_settings WHERE key = ${SETTING_PHOTOS_LAST}) AS last
     FROM (SELECT 1) one LEFT JOIN app_settings s ON s.key = ${SETTING_PHOTOS}`)).rows[0]
   const st = (r.status ?? {}) as { state?: string; groups?: unknown; at?: unknown }
-  const m = normalizeMessageSettings(r.messages)
   return {
     settings: normalizePhotoSettings(r.settings),
     available: cleanGroups(st.groups),
     connected: st.state === 'connected',
     heardAt: typeof st.at === 'string' && !Number.isNaN(Date.parse(st.at)) ? new Date(st.at).toISOString() : null,
-    hours: { from: m.sendFrom, to: m.sendTo },
     runs: cleanRuns(r.runs),
     request: cleanRequest(r.request),
     last: cleanLast(r.last),

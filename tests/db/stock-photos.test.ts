@@ -131,7 +131,6 @@ describe('stock photos (integration)', { skip: !harnessEnabled() && 'set TEST_DB
     let panel = await loadPhotoPanel(h.db)
     assert.equal(panel.request?.id, id)
     assert.equal(panel.request?.pickedAt, null)
-    assert.deepEqual(panel.hours, { from: 9, to: 21 }) // default sending hours
 
     const run = await photoRun(h.db, `manual:${id}`)
     assert.equal(run?.kind, 'manual')

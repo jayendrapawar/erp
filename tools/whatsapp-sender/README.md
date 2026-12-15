@@ -46,8 +46,9 @@ Everything you might change is in the app, under **Master → Settings**:
 - **Stock photos:** they go out beside the receipts, so receipts never wait behind photos.
   - **When it looks:** when the program starts, when sending hours begin, at 15:00, and on each
     wake email.
-  - **Pace:** one photo every 4–8 seconds per group, inside the sending hours, up to the photos-a-day
-    limit (set in the app; each group counts).
+  - **Pace:** one photo every 4–8 seconds per group (the next photo is drawn during the pause), up
+    to the photos-a-day limit (set in the app; each group counts). Automatic lists go only inside
+    the sending hours; a **Send now** from the app goes at any time.
   - **Carrying on:** if the limit, the end of the day or a WhatsApp problem stops a list part-way, it
     continues at the next look. `state.json` remembers each photo and group already done.
   - **Groups:** the shop number must be a member of the groups. If it can't post in a group, that

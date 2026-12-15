@@ -434,6 +434,9 @@ function scheduleAfternoon() {
 }
 
 // ── stock photos to the WhatsApp groups ───────────────────────────────────────────
+// A pause between photos so WhatsApp does not see a robot. Kept at 4–8 s on purpose (owner, 15 Dec
+// 2026: rather slower than risk the number being flagged). The next card is drawn during the pause,
+// so a photo costs ~pause + upload (was pause + download + draw + upload, ~7.5 s).
 const PHOTO_GAP_MIN = 4_000
 const PHOTO_GAP_MAX = 8_000
 let photoRunning = false
@@ -464,12 +467,15 @@ async function drawCard(item) {
 }
 
 /**
- * Send the run that is due: every photo to every chosen group, gently, in sending hours, up to the
- * photos-a-day limit. Stopped part-way (limit, evening, WhatsApp trouble) it carries on at the next
- * look with the same run (state.json remembers each photo + group sent). Finished: tell the app.
+ * Send the run that is due: every photo to every chosen group, gently, up to the photos-a-day limit.
+ * Automatic runs only in sending hours; a "Send now" goes whatever the time (owner, 15 Dec 2026).
+ * Stopped part-way (limit, evening, WhatsApp trouble) it carries on at the next look with the same
+ * run (state.json remembers each photo + group sent). Finished: tell the app.
  */
 async function runPhotos(due) {
-  if (photoRunning || !connected || !inHours()) return
+  const manual = due.kind === 'manual'
+  const mayRun = () => manual || inHours()
+  if (photoRunning || !connected || !mayRun()) return
   photoRunning = true
   let count = 0
   try {
@@ -497,15 +503,24 @@ async function runPhotos(due) {
     const left = () => run.items.reduce((n, i) => n + run.groups.filter((g) => !skipGroups.has(g.id) && !done.has(`${i.key}@${g.id}`)).length, 0)
     if (left()) log(`Stock photos (${run.kind}): ${run.items.length} photos to ${run.groups.map((g) => g.name).join(', ')}; ${left()} messages left.`)
     let stopped = false
-    outer: for (const item of run.items) {
+    // Cards drawn one ahead: the next photo is downloaded + drawn while this one waits out its pause.
+    const cards = new Map()
+    const cardFor = (i) => {
+      if (i >= run.items.length) return null
+      if (!cards.has(i)) { const p = drawCard(run.items[i]); p.catch(() => {}); cards.set(i, p) }
+      return cards.get(i)
+    }
+    const needs = (i) => run.groups.some((g) => !done.has(`${run.items[i].key}@${g.id}`) && !skipGroups.has(g.id))
+    outer: for (const [idx, item] of run.items.entries()) {
       let card = null
+      if (needs(idx)) { for (let j = idx + 1; j < run.items.length; j++) if (needs(j)) { cardFor(j); break } }
       for (const g of run.groups) {
         const k = `${item.key}@${g.id}`
         if (done.has(k) || skipGroups.has(g.id)) continue
-        if (!connected || !inHours()) { log('Stock photos: stopped (WhatsApp not connected or outside sending hours); carrying on at the next look.'); stopped = true; break outer }
+        if (!connected || !mayRun()) { log('Stock photos: stopped (WhatsApp not connected or outside sending hours); carrying on at the next look.'); stopped = true; break outer }
         if (photosToday() >= run.perDay) { log(`Stock photos: ${run.perDay} photos sent today (the limit); the rest go tomorrow.`); stopped = true; break outer }
         try {
-          card ??= await drawCard(item)
+          card ??= await cardFor(idx)
         } catch (e) {
           log(`Stock photo ${item.key} left out: ${e.message}`)
           for (const x of run.groups) { const kk = `${item.key}@${x.id}`; if (!done.has(kk)) { done.add(kk); state.photoRun.done.push(kk) } }
@@ -532,6 +547,7 @@ async function runPhotos(due) {
         markPhoto(k)
         count++
       }
+      cards.delete(idx)
     }
     if (!stopped) {
       const sent = run.items.map((i) => ({ key: i.key, sig: i.sig }))
