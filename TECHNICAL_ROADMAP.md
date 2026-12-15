@@ -167,7 +167,7 @@ Owner rule for every change from here (15 Dec 2026): **fine with changes as long
 
 
 
-### Owner report 15 Dec: "Inventory took 7 s" (PERF-05) — fixed on `development` (eadb7ae), NOT live
+### Owner report 15 Dec: "Inventory took 7 s" (PERF-05) — LIVE since 15 Dec (main f6d721f)
 
 Site itself fast on the owner's phone (so OPS-06 is this laptop's connection only). Measured: database time on LIVE
 (read-only login) 0.2–0.6 s for the page + 0.6–0.75 s for the Overview figures; the phone then waited for a second
@@ -186,6 +186,23 @@ within 2 min; Refresh button unchanged.
 | DB-02 | Deferred on evidence: orders (258 on TEST, 20 on LIVE) and sale_bills are still tiny; re-measure with pg_stat_statements when LIVE passes ~5,000 orders. |
 | DB-05 | pg_stat_statements on TEST (done earlier). |
 | DB-03 | Moves to Stage 5 with PERF-02 (same code). |
+
+
+### Owner report 15 Dec: "a tap gives no sign it is loading" (UX-01) — on `development` (add957e), NOT live
+
+Cause: Next shows a page's loading screen only once the server answers (1–3 s on a cold start), and the Home tiles
+navigate with router.push (never prefetched). Fix: an app-wide busy bar (components/busy-bar.tsx) that appears
+within ~0.15 s of a tap while a page change or server action started by that tap is waiting (background refreshes
+excluded), and the tapped Home tile shows a spinner + "Opening…" at once. No server/DB cost. Measured on a slow
+connection: tile 0.06 s, bar 0.15 s, page 1.6 s (nothing was shown before).
+
+### Stage 5 — Performance (15 Dec 2026) — on `development`, NOT live
+
+| Item | Commit | Result |
+|---|---|---|
+| PERF-02 + DB-03 | `ed01279` | /orders, /orders/salesman, /orders/biller send only the catalogue version; screens use the phone's saved copy (re-downloaded only after a Master edit; old copy used meanwhile). Dispatcher gets no catalogue; full retailer rows only for billers. Salesman page 2,606 → 67 KB (~1.4 → 0.2–0.4 s), biller 2,973 → 591 KB, dispatcher 2,752 → 213 KB; a salesman visit no longer reads the catalogue tables. Trade-off: a phone's very first visit waits ~2–3 s for article search (one-time download). Found while testing: text typed before a page becomes interactive can be lost — normal for server-drawn pages, not caused by this change (smaller pages shorten that moment). |
+| PERF-03 part 1 | `890a951` | Master → Retailers draws 100 parties at a time (was all 905, twice): accountant /master 5,153 → 2,218 KB. |
+| PERF-03 part 2 | — | **Open:** Master still sends 1.8 MB of data for all 9 tabs on open. Per-tab loading touches articles-tab.tsx / settings-tab.tsx, which another session is editing right now — do after their work is committed. |
 
 ## 4. Per-change cost statement for Stage 1 (as required by AGENTS.md)
 
