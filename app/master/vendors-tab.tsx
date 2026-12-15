@@ -18,6 +18,7 @@ import type { Vendor } from '@/app/actions/vendors'
 import { csvToCells, downloadCsv } from '@/lib/csv'
 import { UploadGuide, type UploadColumn } from '@/components/upload-guide'
 import { DialogKeys } from '@/components/dialog-keys'
+import { useShowMore } from '@/components/show-more'
 
 const RETAILER_FILTERS: ColumnFilterDef<Vendor>[] = [
   { key: 'id', label: 'ID', kind: 'text', get: v => v.id },
@@ -195,6 +196,9 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
   }
 
   const filtered = useMemo(() => applyColumnFilters(vendors, RETAILER_FILTERS, filters), [vendors, filters])
+  // 905+ parties were drawn twice (cards + table) on every open: 3.3 MB for the accountant, whose Master
+  // opens on this tab (audit PERF-03). Search and filters still cover all parties; 100 are drawn at a time.
+  const { visible: shown, more } = useShowMore(filtered, 100, filters)
 
   // Bill type and payment terms (payments): loaded when a retailer is opened (1 query).
   const [terms, setTerms] = useState<TermsForm>(EMPTY_TERMS)
@@ -317,7 +321,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
 
       {/* ── Mobile: card list ── */}
       <div className="sm:hidden space-y-3">
-        {filtered.map(v => (
+        {shown.map(v => (
           <div key={v.id} data-list-row className="rounded-2xl border border-border bg-card overflow-hidden">
             {/* Card header */}
             <div className="flex items-start justify-between gap-2 px-4 pt-4 pb-3">
@@ -383,6 +387,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
             </div>
           </div>
         ))}
+        {more}
       </div>
 
       {/* ── Desktop: table ── */}
@@ -405,7 +410,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
               <FilterRow columns={[...RETAILER_FILTERS, null]} values={filters} onChange={setFilters} />
             </thead>
             <tbody className="divide-y divide-border">
-              {filtered.map(v => (
+              {shown.map(v => (
                 <tr key={v.id} data-list-row className="hover:bg-muted/30 transition-colors">
                   <td className="pl-4 pr-2 py-3 font-mono text-xs text-muted-foreground whitespace-nowrap">{v.id}</td>
                   <td className="px-2 py-3 max-w-[160px]">
@@ -440,6 +445,7 @@ export function VendorsTab({ initialVendors, onListChange }: Props) {
             </tbody>
           </table>
         </div>
+        {more}
       </div>
 
       {/* ── Add / Edit Modal ── */}

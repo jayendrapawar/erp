@@ -1,9 +1,10 @@
 import { requirePageUser } from '@/lib/authz'
 import { getSalesmanOrders } from '@/app/actions/orders'
-import { loadCatalogue } from '@/app/actions/catalogue'
+import { db } from '@/lib/db'
+import { getCatalogueVersion } from '@/lib/catalog/version'
 import { getSets } from '@/app/actions/sets'
 import { getPickersList } from '@/app/actions/users'
-import { SalesmanDashboard } from './salesman-dashboard'
+import { SalesmanWithCatalogue } from '@/components/orders/with-catalogue'
 
 export const metadata = { title: 'Salesman — Orders & Billing | Shayona' }
 
@@ -13,19 +14,20 @@ export default async function SalesmanPage() {
   sessionUser = { id: me.id, name: me.name, email: me.email }
 
   // Load orders, catalogue, sets and pickers in parallel — one round-trip total
-  const [myOrders, catalogue, sets, pickers] = await Promise.all([
+  // Catalogue version only; the phone keeps the catalogue (audit PERF-02).
+  const [myOrders, catalogueVersion, sets, pickers] = await Promise.all([
     getSalesmanOrders(),
-    loadCatalogue(),
+    getCatalogueVersion(db),
     getSets(),
     getPickersList(),
   ])
 
   return (
-    <SalesmanDashboard
+    <SalesmanWithCatalogue
       orders={myOrders}
       userName={sessionUser?.name ?? ''}
       userId={me.id}
-      catalogue={catalogue}
+      catalogueVersion={catalogueVersion}
       sets={sets}
       pickers={pickers}
     />

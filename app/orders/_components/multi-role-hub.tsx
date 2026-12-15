@@ -3,11 +3,9 @@
 import { ShopOrdersPanel } from '@/components/orders/shop-orders-panel'
 import { useState, useEffect } from 'react'
 import { PageNav } from '@/components/page-nav'
-import { SalesmanDashboard } from '../salesman/salesman-dashboard'
-import { BillerDashboard } from '../biller/biller-dashboard'
+import { BillerWithCatalogue, SalesmanWithCatalogue } from '@/components/orders/with-catalogue'
 import { DispatcherDashboard } from '../dispatcher/dispatcher-dashboard'
 import type { DeliveryDriver, DispatchOrder } from '@/lib/delivery/queue'
-import type { CatalogueData } from '@/app/actions/catalogue'
 import type { BillingVendor } from '@/components/billing-scanner-page'
 import type { OrderSet } from '@/app/actions/sets'
 import { tablistKeyDown, useTabKeys } from '@/lib/shortcuts/tabs'
@@ -22,7 +20,8 @@ interface Props {
   currentBillerId: string
   dispatcherOrders: DispatchOrder[]
   deliveryDrivers?: DeliveryDriver[]
-  catalogue: CatalogueData
+  /** The catalogue's version; the screens take the catalogue from the phone's saved copy (PERF-02). */
+  catalogueVersion: string
   sets: OrderSet[]
   pickers: { id: string; name: string | null }[]
   billingVendors?: BillingVendor[]
@@ -110,7 +109,7 @@ export function MultiRoleOrdersHub({
   currentBillerId,
   dispatcherOrders,
   deliveryDrivers = [],
-  catalogue,
+  catalogueVersion,
   sets,
   pickers,
   billingVendors = [],
@@ -168,12 +167,12 @@ export function MultiRoleOrdersHub({
         {TABS.length > 1 && <div className="md:hidden"><GridTabBar tabs={TABS} active={activeTab} onChange={handleTabChange} /></div>}
 
         {hasSalesman && activeTab === 'salesman' && (
-          <SalesmanDashboard orders={salesmanOrders} userName={userName} userId={currentPickerId} embedded catalogue={catalogue} sets={sets} pickers={pickers} />
+          <SalesmanWithCatalogue orders={salesmanOrders} userName={userName} userId={currentPickerId} embedded catalogueVersion={catalogueVersion} sets={sets} pickers={pickers} />
         )}
 
         {hasBiller && (
           <div className={activeTab === 'biller' ? '' : 'hidden'}>
-            <BillerDashboard orders={billerOrders} currentBillerId={currentBillerId} vendors={billingVendors} articles={catalogue.articles.map(a => a.artNumber)} pickers={pickers} embedded />
+            <BillerWithCatalogue orders={billerOrders} currentBillerId={currentBillerId} vendors={billingVendors} catalogueVersion={catalogueVersion} pickers={pickers} embedded />
           </div>
         )}
 

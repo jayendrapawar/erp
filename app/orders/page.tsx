@@ -6,7 +6,7 @@ import { vendors } from '@/lib/db/schema'
 import { eq, asc } from 'drizzle-orm'
 import { getSalesmanOrders, getBillerQueue } from '@/app/actions/orders'
 import { loadDispatchQueue, type DeliveryDriver, type DispatchOrder } from '@/lib/delivery/queue'
-import { loadCatalogue } from '@/app/actions/catalogue'
+import { getCatalogueVersion } from '@/lib/catalog/version'
 import { getSets } from '@/app/actions/sets'
 import { getPickersList } from '@/app/actions/users'
 import { MultiRoleOrdersHub } from './_components/multi-role-hub'
@@ -52,9 +52,12 @@ export default async function OrdersPage() {
       promises.push(loadDispatchQueue().then(res => { dispatcherOrders = res.dispatchOrders; deliveryDrivers = res.drivers }))
     }
 
-    const [catalogue, vendorRows, sets, pickers] = await Promise.all([
-      loadCatalogue(),
-      db.select(retailerColumns).from(vendors).where(eq(vendors.status, 'active')).orderBy(asc(vendors.partyName)),
+    // Only the catalogue VERSION: the phone keeps the catalogue itself (components/orders/with-catalogue.tsx,
+    // audit PERF-02). The full retailer rows only for a biller (the others never use them).
+    const needsCatalogue = orderRoles.includes('salesman') || orderRoles.includes('biller')
+    const [catalogueVersion, vendorRows, sets, pickers] = await Promise.all([
+      needsCatalogue ? getCatalogueVersion(db) : Promise.resolve(''),
+      orderRoles.includes('biller') ? db.select(retailerColumns).from(vendors).where(eq(vendors.status, 'active')).orderBy(asc(vendors.partyName)) : Promise.resolve([]),
       getSets(),
       getPickersList(),
       ...promises,
@@ -72,7 +75,7 @@ export default async function OrdersPage() {
         currentBillerId={me.id}
         dispatcherOrders={dispatcherOrders}
         deliveryDrivers={deliveryDrivers}
-        catalogue={catalogue}
+        catalogueVersion={catalogueVersion}
         sets={sets}
         pickers={pickers}
         billingVendors={billingVendors}

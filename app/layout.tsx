@@ -4,6 +4,7 @@ import { Inter, Space_Grotesk } from 'next/font/google'
 import './globals.css'
 import { LanguageProvider } from '@/lib/language-context'
 import { GlobalNetworkStatus } from '@/components/global-network-status'
+import { BusyBar } from '@/components/busy-bar'
 import { ServiceWorkerRegistration } from '@/components/service-worker-registration'
 import { AppShell } from '@/components/app-nav'
 import { THEME_INIT_SCRIPT } from '@/lib/theme'
@@ -53,6 +54,7 @@ export default function RootLayout({
         <LanguageProvider>
           <ServiceWorkerRegistration />
           <GlobalNetworkStatus />
+          <BusyBar />
           <AppShell>{children}</AppShell>
         </LanguageProvider>
         {process.env.NODE_ENV === 'production' && <Analytics />}
