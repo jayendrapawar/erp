@@ -3,7 +3,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cleanMessageSettings, cleanStatus, normalizeMessageSettings } from '../../lib/settings/messages'
+import { cleanMessageSettings, cleanStatus, normalizeMessageSettings, shouldAskForQr } from '../../lib/settings/messages'
 
 test('nothing saved yet: test mode, 9:00–21:00, 300 a day (the old env switches still count)', () => {
   const before = { e: process.env.RECEIPT_EMAIL_TO_PARTIES, w: process.env.WHATSAPP_TO_PARTIES }
@@ -43,4 +43,12 @@ test('the PC status: known states only; a QR only while linking; phone as digits
   assert.equal(cleanStatus({ state: 'linking', qr: '2@abc' }).qr, '2@abc')
   assert.throws(() => cleanStatus({ state: 'whatever' }), /Unknown state/)
   assert.throws(() => cleanStatus(null), /Unknown state/)
+})
+
+test('QR popup: a new QR is asked for only when WhatsApp is not connected and no QR is on show', () => {
+  assert.equal(shouldAskForQr('connected'), false)
+  assert.equal(shouldAskForQr('linking'), false)
+  assert.equal(shouldAskForQr('logged_out'), true)
+  assert.equal(shouldAskForQr('link_expired'), true)
+  assert.equal(shouldAskForQr(null), true)
 })

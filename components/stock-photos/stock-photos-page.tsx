@@ -9,15 +9,17 @@
 
 import Link from 'next/link'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowLeft, CheckCircle2, Download, EyeOff, Loader2, MonitorSmartphone, RefreshCw, Send, Share2, WifiOff, X } from 'lucide-react'
+import { ArrowLeft, Check, CheckCircle2, Download, Loader2, MonitorSmartphone, RefreshCw, Send, Share2, WifiOff, X } from 'lucide-react'
 import { PageHeader } from '@/app/orders/_components/shared'
 import { PageNav } from '@/components/page-nav'
 import { card, inputCls, n } from '@/components/reports/shared'
 import { useOnline } from '@/lib/use-online'
 import { cancelPhotosNowAction, getStockPhotos, savePhotoSettingsAction, sendPhotosNowAction, type StockPhotosData } from '@/app/actions/stock-photos'
-import { ALL_PICKS, SHOWS, hasPicks, pickItems, pickMenu, picksText, type Facet, type PhotoPicks, type StockPhotoItem } from '@/lib/stock-photos/model'
+import { ALL_PICKS, SHOWS, hasPicks, isGroupId, phoneTarget, pickItems, pickMenu, picksText, type Facet, type PhotoPicks, type StockPhotoItem } from '@/lib/stock-photos/model'
 import type { PhotoPanel, PhotoSettings } from '@/lib/stock-photos/settings'
 import { drawCard } from './draw-card'
+import { WhatsAppLinkPopup } from '@/components/whatsapp-link-popup'
+import { DialogKeys } from '@/components/dialog-keys'
 
 const PART = 30
 const btn = 'flex h-9 items-center gap-1.5 rounded-lg border border-border px-3 text-sm font-semibold hover:bg-muted disabled:opacity-50'
@@ -164,7 +166,14 @@ export function StockPhotosPage({ canGroups }: { canGroups: boolean }) {
             {canGroups && <OfficePanel panel={data.panel} picks={picks} onChanged={load} />}
           </div>
 
-          {candidates.length > 0 && <Preview items={candidates} excluded={picks.exclude} onToggle={(key) => set({ exclude: flip(picks.exclude, key) })} />}
+          {candidates.length > 0 && (
+            <Preview items={candidates} excluded={picks.exclude}
+              onToggle={(key) => set({ exclude: flip(picks.exclude, key) })}
+              onAll={(on) => {
+                const keys = new Set(candidates.map((i) => i.key))
+                set({ exclude: on ? picks.exclude.filter((k) => !keys.has(k)) : [...new Set([...picks.exclude, ...keys])] })
+              }} />
+          )}
         </>
       )}
     </div>
@@ -303,19 +312,28 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
   const [busy, setBusy] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [groupQuery, setGroupQuery] = useState('')
+  // The office WhatsApp is logged out: its QR pops up (owner, 15 Dec 2026) on "Send now", or from the status.
+  const [linkPopup, setLinkPopup] = useState(false)
   useEffect(() => { setForm(panel?.settings ?? null) }, [panel])
 
   if (!panel || !form) {
     return (
       <section className={`${card} space-y-1 p-3`}>
-        <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp groups</h2>
+        <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp</h2>
         <p className="text-sm text-muted-foreground">The office PC WhatsApp sender is not set up on this site yet, so photos can only be sent from a phone for now.</p>
       </section>
     )
   }
   const set = (p: Partial<PhotoSettings>) => setForm({ ...form, ...p })
   const q = groupQuery.trim().toLowerCase()
-  const matches = q ? panel.available.filter((g) => g.name.toLowerCase().includes(q) && !form.groups.some((x) => x.id === g.id)).slice(0, 8) : []
+  const chosenIds = new Set(form.groups.map((g) => g.id))
+  // A typed mobile number is offered as a chat of its own; group names are searched in what the PC reported.
+  const phone = phoneTarget(groupQuery)
+  const matches = [
+    ...(phone && !chosenIds.has(phone.id) ? [phone] : []),
+    ...(q ? panel.available.filter((g) => g.name.toLowerCase().includes(q) && !chosenIds.has(g.id)).slice(0, 8) : []),
+  ]
+  const add = (g: { id: string; name: string }) => { set({ groups: [...form.groups, g] }); setGroupQuery('') }
 
   async function run(what: string, fn: () => Promise<{ ok: boolean; error?: string }>, done: string) {
     setBusy(what)
@@ -333,38 +351,46 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
   return (
     <section className={`${card} space-y-3 p-3`}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp groups</h2>
+        <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp</h2>
         <p className="text-xs text-muted-foreground">
-          WhatsApp on the office PC: <b className={panel.connected ? 'text-emerald-600' : 'text-amber-600'}>{panel.connected ? 'connected' : 'not connected'}</b>
+          WhatsApp on the office PC: {panel.connected
+            ? <b className="text-emerald-600">connected</b>
+            : <button type="button" onClick={() => setLinkPopup(true)} className="font-bold text-amber-600 underline underline-offset-2">not connected — link it</button>}
           {' · '}last full list {when(panel.runs.fullAt)} · last new arrivals {when(panel.runs.newAt)}
         </p>
       </div>
       {msg && <p role="status" className={`rounded-lg px-3 py-2 text-sm ${msg.ok ? 'border border-emerald-500/40 bg-emerald-500/10' : 'bg-destructive/15 text-destructive'}`}>{msg.text}</p>}
 
       <div className="space-y-1.5">
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Send to these groups</p>
+        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Send to these groups or numbers</p>
         <div className="flex flex-wrap gap-2">
           {form.groups.map((g) => (
             <span key={g.id} className="flex h-9 items-center gap-1.5 rounded-full border border-primary bg-primary/10 pl-3 pr-1 text-sm font-semibold">
+              <span className="text-xs font-normal text-muted-foreground">{isGroupId(g.id) ? 'Group' : 'Number'}</span>
               {g.name}
               <button type="button" aria-label={`Remove ${g.name}`} className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-muted" onClick={() => set({ groups: form.groups.filter((x) => x.id !== g.id) })}><X className="h-3.5 w-3.5" /></button>
             </span>
           ))}
           {form.groups.length === 0 && <span className="text-sm text-muted-foreground">None chosen yet.</span>}
         </div>
-        {panel.available.length === 0
-          ? <p className="text-sm text-muted-foreground">The office PC has not reported any groups. Add the shop&apos;s WhatsApp number to the retailer groups; they show here once the office PC is connected.</p>
-          : <div className="relative max-w-sm">
-              <input className={`${inputCls} w-full`} placeholder={`Find a group (${panel.available.length} on this number)…`} value={groupQuery} onChange={(e) => setGroupQuery(e.target.value)} />
-              {matches.length > 0 && (
-                <ul className="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border border-border bg-card shadow-lg">
-                  {matches.map((g) => (
-                    <li key={g.id}><button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => { set({ groups: [...form.groups, g] }); setGroupQuery('') }}>{g.name}</button></li>
-                  ))}
-                </ul>
-              )}
-              {q && matches.length === 0 && <p className="mt-1 text-xs text-muted-foreground">No group with that name.</p>}
-            </div>}
+        <div className="relative max-w-md">
+          <input className={`${inputCls} w-full`} inputMode="text" value={groupQuery} onChange={(e) => setGroupQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && matches[0]) { e.preventDefault(); add(matches[0]) } }}
+            placeholder={panel.available.length ? `Type a group name (${panel.available.length} on this number) or a mobile number…` : 'Type a mobile number…'} />
+          {matches.length > 0 && (
+            <ul className="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border border-border bg-card shadow-lg">
+              {matches.map((g) => (
+                <li key={g.id}>
+                  <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => add(g)}>
+                    <span className="w-14 shrink-0 text-xs text-muted-foreground">{isGroupId(g.id) ? 'Group' : 'Number'}</span>{g.name}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {q && matches.length === 0 && <p className="mt-1 text-xs text-muted-foreground">No group with that name on the shop&apos;s WhatsApp. For a person, type their 10-digit mobile number.</p>}
+          <p className="mt-1 text-xs text-muted-foreground">A group must have the shop&apos;s WhatsApp number in it. A number gets the photos in its own chat.</p>
+        </div>
       </div>
 
       <div className="space-y-2 rounded-lg border border-border p-2">
@@ -403,27 +429,43 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
               <button type="button" className={btn} disabled={busy != null} onClick={() => void run('cancel', cancelPhotosNowAction, 'Taken back.')}>Take back</button>
             </>
           : <button type="button" className={btn} disabled={busy != null || !hasPicks(picks) || panel.settings.groups.length === 0}
-              onClick={() => void run('now', () => sendPhotosNowAction(picks), 'Sent to the office PC. It posts them to the groups in sending hours, a few seconds apart.')}>
+              onClick={() => void run('now', async () => {
+                const r = await sendPhotosNowAction(picks)
+                if (r.ok && !panel.connected) setLinkPopup(true)
+                return r
+              }, 'Sent to the office PC. It posts them to the groups in sending hours, a few seconds apart.')}>
               <Send className="h-4 w-4" />Send this choice to the groups now
             </button>}
-        {panel.settings.groups.length === 0 && !panel.request && <span className="text-xs text-muted-foreground">Choose and save the groups first.</span>}
+        {panel.settings.groups.length === 0 && !panel.request && <span className="text-xs text-muted-foreground">Choose and save the groups or numbers first.</span>}
       </div>
+      {linkPopup && <WhatsAppLinkPopup what="The photos" onClose={() => { setLinkPopup(false); onChanged() }} />}
     </section>
   )
 }
 
-// ── what will go: tap a photo to leave it out ───────────────────────────────────
+// ── what will go: tick to choose, tap for the details ──────────────────────────
 
-function Preview({ items, excluded, onToggle }: { items: StockPhotoItem[]; excluded: string[]; onToggle: (key: string) => void }) {
+const rs = (v: number) => `₹${Math.round(v).toLocaleString('en-IN')}`
+
+function Preview({ items, excluded, onToggle, onAll }: {
+  items: StockPhotoItem[]; excluded: string[]; onToggle: (key: string) => void; onAll: (on: boolean) => void
+}) {
   const [all, setAll] = useState(false)
+  const [open, setOpen] = useState<StockPhotoItem | null>(null)
   const shown = all ? items : items.slice(0, 48)
   const out = new Set(excluded)
+  const chosen = items.filter((i) => !out.has(i.key)).length
   return (
     <section className="space-y-2">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="text-sm font-semibold">What will go</h2>
-        <p className="text-xs text-muted-foreground">Tap a photo to leave it out; tap again to put it back. Only the main photo of each article colour is sent.</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-sm font-semibold">Photos</h2>
+        <span className="text-sm text-muted-foreground">{n(chosen)} of {n(items.length)} selected</span>
+        <span className="ml-auto flex gap-2">
+          <button type="button" className={btn} disabled={chosen === items.length} onClick={() => onAll(true)}><CheckCircle2 className="h-4 w-4" />Select all</button>
+          <button type="button" className={btn} disabled={chosen === 0} onClick={() => onAll(false)}>Unselect all</button>
+        </span>
       </div>
+      <p className="text-xs text-muted-foreground">Tap a photo for its stock by size and MRP. The tick chooses whether it is sent. Select all / Unselect all work on the photos shown by the choice above. Only the main photo of each article colour is sent.</p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6">
         {shown.map((i) => {
           const r = i.ranges
@@ -431,27 +473,111 @@ function Preview({ items, excluded, onToggle }: { items: StockPhotoItem[]; exclu
           const arriving = [...new Set(r.flatMap((x) => x.arriving))]
           const mrps = [...new Set(r.map((x) => x.mrp).filter((m): m is number => m != null))]
           const old = r.flatMap((x) => x.oldMrp)
-          const left = out.has(i.key)
+          const pairs = r.reduce((t, x) => t + x.stock.reduce((u, y) => u + y.pairs, 0), 0)
+          const on = !out.has(i.key)
           return (
-            <button key={i.key} type="button" aria-pressed={!left} onClick={() => onToggle(i.key)}
-              className={`${card} relative overflow-hidden text-left transition ${left ? 'opacity-40 grayscale' : 'hover:ring-2 hover:ring-primary/40'}`}>
-              {left && <span className="absolute left-1.5 top-1.5 z-10 flex items-center gap-1 rounded-full bg-foreground px-2 py-0.5 text-[11px] font-semibold text-background"><EyeOff className="h-3 w-3" />Left out</span>}
-              {i.discountPct ? <span className="absolute right-1.5 top-1.5 z-10 rounded-full bg-red-600 px-2 py-0.5 text-[11px] font-bold text-white">{i.discountPct}% off</span> : null}
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={i.photo} alt={`${i.name} ${i.color}`} loading="lazy" className="aspect-square w-full bg-white object-contain" />
-              <div className="space-y-0.5 p-2 text-xs">
-                <p className="truncate font-semibold">{i.name}</p>
-                <p className="truncate text-muted-foreground">{i.color}</p>
-                <p>{mrps.length ? mrps.map((m) => `₹${m}`).join(' / ') : 'MRP on request'}</p>
-                {sizes.length > 0 && <p className="truncate">Sizes {sizes.join(' ')}</p>}
-                {arriving.length > 0 && <p className="truncate font-semibold text-amber-700">{sizes.length ? 'Arriving' : 'Arriving soon'} {arriving.join(' ')}</p>}
-                {old.map((o) => <p key={o.mrp} className="truncate font-semibold text-emerald-700">Old MRP ₹{o.mrp}: {o.sizes.join(' ')}</p>)}
-              </div>
-            </button>
+            <div key={i.key} className={`${card} relative overflow-hidden transition ${on ? 'ring-2 ring-primary' : 'opacity-60'}`}>
+              <button type="button" role="checkbox" aria-checked={on} aria-label={`${on ? 'Unselect' : 'Select'} ${i.name} ${i.color}`} onClick={() => onToggle(i.key)}
+                className={`absolute right-1.5 top-1.5 z-10 flex h-8 w-8 items-center justify-center rounded-full border-2 shadow ${on ? 'border-primary bg-primary text-primary-foreground' : 'border-white bg-black/30 text-transparent'}`}>
+                <Check className="h-4 w-4" strokeWidth={3} />
+              </button>
+              {i.discountPct ? <span className="absolute left-1.5 top-1.5 z-10 rounded-full bg-red-600 px-2 py-0.5 text-[11px] font-bold text-white">{i.discountPct}% off</span> : null}
+              <button type="button" className="block w-full text-left" onClick={() => setOpen(i)} aria-label={`Details of ${i.name} ${i.color}`}>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={i.photo} alt="" loading="lazy" className="aspect-square w-full bg-white object-contain" />
+                <div className="space-y-0.5 p-2 text-xs">
+                  <p className="truncate font-semibold">{i.name}</p>
+                  <p className="truncate text-muted-foreground">{i.color}</p>
+                  <p>{mrps.length ? mrps.map((m) => rs(m)).join(' / ') : 'MRP on request'}{pairs ? <span className="text-muted-foreground"> · {n(pairs)} pairs</span> : null}</p>
+                  {sizes.length > 0 && <p className="truncate">Sizes {sizes.join(' ')}</p>}
+                  {arriving.length > 0 && <p className="truncate font-semibold text-amber-700">{sizes.length ? 'Arriving' : 'Arriving soon'} {arriving.join(' ')}</p>}
+                  {old.map((o) => <p key={o.mrp} className="truncate font-semibold text-emerald-700">Old MRP {rs(o.mrp)}: {o.sizes.join(' ')}</p>)}
+                </div>
+              </button>
+            </div>
           )
         })}
       </div>
       {!all && items.length > shown.length && <button type="button" className={btn} onClick={() => setAll(true)}>Show all {n(items.length)}</button>}
+      {open && <Details item={open} on={!out.has(open.key)} onToggle={() => onToggle(open.key)} onClose={() => setOpen(null)} />}
     </section>
+  )
+}
+
+/** One article colour: per code, pairs per size split by the MRP on their labels; arriving sizes. */
+function Details({ item, on, onToggle, onClose }: { item: StockPhotoItem; on: boolean; onToggle: () => void; onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center sm:p-4" onClick={onClose}>
+      <DialogKeys onClose={onClose} />
+      <section role="dialog" aria-modal="true" aria-labelledby="sp-detail-h" onClick={(e) => e.stopPropagation()}
+        className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl">
+        <div className="relative bg-white">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={item.photo} alt={`${item.name} ${item.color}`} className="mx-auto max-h-72 w-full object-contain" />
+          <button type="button" onClick={onClose} aria-label="Close" className="absolute right-2 top-2 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white"><X className="h-4 w-4" /></button>
+          {item.discountPct ? <span className="absolute left-2 top-2 rounded-full bg-red-600 px-2 py-0.5 text-xs font-bold text-white">Extra {item.discountPct}% off</span> : null}
+        </div>
+        <div className="space-y-4 p-4">
+          <div className="flex items-start gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 id="sp-detail-h" className="text-lg font-bold">{item.name}</h2>
+              <p className="text-sm text-muted-foreground">{item.color}{item.division ? ` · ${item.division}` : ''}</p>
+            </div>
+            <button type="button" onClick={onToggle} className={on ? primary : btn}><Check className="h-4 w-4" />{on ? 'Selected' : 'Select'}</button>
+          </div>
+          {item.ranges.map((r) => <RangeStock key={r.code} r={r} />)}
+        </div>
+      </section>
+    </div>
+  )
+}
+
+function RangeStock({ r }: { r: StockPhotoItem['ranges'][number] }) {
+  const latest = r.mrp
+  // Columns: every label MRP seen in this code's stock, highest first; then pairs without a label MRP.
+  const mrps = [...new Set(r.stock.flatMap((s) => s.byMrp.map((b) => b.mrp)))].sort((a, b) => b - a)
+  const unknown = (s: StockPhotoItem['ranges'][number]['stock'][number]) => s.pairs - s.byMrp.reduce((t, b) => t + b.pairs, 0)
+  const anyUnknown = r.stock.some((s) => unknown(s) > 0)
+  const total = r.stock.reduce((t, s) => t + s.pairs, 0)
+  const col = (m: number) => r.stock.reduce((t, s) => t + (s.byMrp.find((b) => b.mrp === m)?.pairs ?? 0), 0)
+  const label = (m: number) => (latest != null && m < latest - 0.5 ? 'Old ' : latest != null && Math.abs(m - latest) <= 0.5 ? 'New ' : '') + rs(m)
+  return (
+    <div className="space-y-2 rounded-xl border border-border p-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+        <span className="font-semibold">{r.code}{r.segment ? <span className="font-normal text-muted-foreground"> · {r.segment}{r.type ? ` ${r.type}` : ''}</span> : null}</span>
+        <span>Current MRP <b>{latest != null ? rs(latest) : 'not known'}</b></span>
+      </div>
+      {r.stock.length === 0
+        ? <p className="text-sm text-muted-foreground">Nothing in stock.</p>
+        : <div className="overflow-x-auto">
+            <table className="w-full text-sm tabular-nums">
+              <thead>
+                <tr className="border-b border-border text-xs text-muted-foreground">
+                  <th className="py-1 pr-2 text-left font-medium">Size</th>
+                  {mrps.map((m) => <th key={m} className={`px-2 py-1 text-right font-medium ${latest != null && m < latest - 0.5 ? 'text-emerald-600' : ''}`}>{label(m)}</th>)}
+                  {anyUnknown && <th className="px-2 py-1 text-right font-medium" title="Hand-counted pairs: no label, so no MRP known">No label</th>}
+                  <th className="py-1 pl-2 text-right font-medium">Pairs</th>
+                </tr>
+              </thead>
+              <tbody>
+                {r.stock.map((s) => (
+                  <tr key={s.size} className="border-b border-border/50">
+                    <td className="py-1 pr-2 font-semibold">{s.size}</td>
+                    {mrps.map((m) => { const v = s.byMrp.find((b) => b.mrp === m)?.pairs ?? 0; return <td key={m} className={`px-2 py-1 text-right ${v && latest != null && m < latest - 0.5 ? 'font-semibold text-emerald-600' : ''}`}>{v || '·'}</td> })}
+                    {anyUnknown && <td className="px-2 py-1 text-right text-muted-foreground">{unknown(s) || '·'}</td>}
+                    <td className="py-1 pl-2 text-right font-semibold">{s.pairs}</td>
+                  </tr>
+                ))}
+                <tr className="text-xs font-semibold">
+                  <td className="py-1 pr-2">Total</td>
+                  {mrps.map((m) => <td key={m} className="px-2 py-1 text-right">{col(m)}</td>)}
+                  {anyUnknown && <td className="px-2 py-1 text-right">{r.stock.reduce((t, s) => t + unknown(s), 0)}</td>}
+                  <td className="py-1 pl-2 text-right">{total}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>}
+      {r.arriving.length > 0 && <p className="text-sm font-semibold text-amber-700">Arriving from Relaxo: {r.arriving.join('  ')}</p>}
+    </div>
   )
 }

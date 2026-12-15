@@ -12,7 +12,7 @@
 import { sql } from 'drizzle-orm'
 import type { Actor, Db, DbOrTx } from '@/lib/db/types'
 import { audit } from '@/lib/audit'
-import { cleanGroups, type WaGroup } from '@/lib/stock-photos/model'
+import { cleanGroups, isGroupId, type WaGroup } from '@/lib/stock-photos/model'
 
 export const SETTING_MESSAGES = 'messages.settings'
 export const SETTING_WA_STATUS = 'whatsapp.status'
@@ -97,7 +97,7 @@ export function cleanStatus(raw: unknown): Omit<WhatsAppStatus, 'at'> & { groups
   const qr = state === 'linking' ? String(x.qr ?? '').slice(0, 1000) : ''
   const linkRequestedAt = String(x.linkRequestedAt ?? '').slice(0, 40)
   // Groups only while connected (an older PC program sends none: the list stays empty).
-  const groups = state === 'connected' ? cleanGroups(x.groups) : []
+  const groups = state === 'connected' ? cleanGroups(x.groups).filter((g) => isGroupId(g.id)) : []
   return { state, phone, qr, linkRequestedAt, groups }
 }
 
@@ -162,6 +162,35 @@ export async function saveMessageSettings(db: Db, actor: Actor, raw: unknown): P
     await audit(tx, { actor, action: 'setting.changed', entityType: 'app_setting', entityId: SETTING_MESSAGES, before: before as Record<string, unknown> | null, after: { ...next } })
   })
   return next
+}
+
+/**
+ * The QR popup may ask the PC for a new QR only when WhatsApp is not connected and no QR is on show
+ * (logged out, QR expired, or the PC never reported). A connected WhatsApp is never logged out from there.
+ */
+export function shouldAskForQr(state: WhatsAppState | null | undefined): boolean {
+  return state !== 'connected' && state !== 'linking'
+}
+
+/** True when the office PC last said its WhatsApp is connected. 1 statement (one key). */
+export async function whatsappLinked(db: DbOrTx): Promise<boolean> {
+  const r = await db.execute<{ state: string | null }>(sql`SELECT value->>'state' AS state FROM app_settings WHERE key = ${SETTING_WA_STATUS}`)
+  return r.rows[0]?.state === 'connected'
+}
+
+/** What the QR popup needs (components/whatsapp-link-popup.tsx): the PC's state and the last link request. 1 query. */
+export interface WhatsAppLink { on: boolean; status: WhatsAppStatus | null; linkRequestedAt: string }
+
+export async function loadWhatsAppLink(db: DbOrTx): Promise<WhatsAppLink> {
+  const r = (await db.execute<{ status: unknown; link: unknown }>(sql`
+    SELECT (SELECT value FROM app_settings WHERE key = ${SETTING_WA_STATUS}) AS status,
+           (SELECT value FROM app_settings WHERE key = ${SETTING_WA_LINK}) AS link`)).rows[0]
+  const st = r?.status as Partial<WhatsAppStatus> & { at?: string } | null
+  return {
+    on: Boolean(process.env.WHATSAPP_SENDER_TOKEN),
+    status: st?.state ? { state: st.state, phone: st.phone ?? '', qr: st.qr ?? '', at: st.at ? new Date(st.at).toISOString() : '', linkRequestedAt: st.linkRequestedAt ?? '' } : null,
+    linkRequestedAt: String((r?.link as { requestedAt?: string } | null)?.requestedAt ?? ''),
+  }
 }
 
 /** "Link again": the PC logs out and shows a new QR (it hears of it from the wake email). 1 transaction. */

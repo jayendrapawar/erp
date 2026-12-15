@@ -480,6 +480,20 @@ async function runPhotos(due) {
     if (state.photoRun?.id !== run.id) { state.photoRun = { id: run.id, done: [] }; saveState() }
     const done = new Set(state.photoRun.done)
     const skipGroups = new Set()
+    // Recipients are groups ("…@g.us") or people by mobile ("91…@s.whatsapp.net"): a person's chat is
+    // looked up once per run (the shop's own number = its own chat).
+    const chats = new Map()
+    const chatOf = async (g) => {
+      if (g.id.endsWith('@g.us')) return g.id
+      if (!chats.has(g.id)) {
+        const num = g.id.split('@')[0]
+        let jid = null
+        if (ownJid && ownJid.split('@')[0] === num) jid = ownJid
+        else { const [r] = (await sock.onWhatsApp(num)) ?? []; jid = r?.exists ? r.jid : null }
+        chats.set(g.id, jid)
+      }
+      return chats.get(g.id)
+    }
     const left = () => run.items.reduce((n, i) => n + run.groups.filter((g) => !skipGroups.has(g.id) && !done.has(`${i.key}@${g.id}`)).length, 0)
     if (left()) log(`Stock photos (${run.kind}): ${run.items.length} photos to ${run.groups.map((g) => g.name).join(', ')}; ${left()} messages left.`)
     let stopped = false
@@ -498,9 +512,12 @@ async function runPhotos(due) {
           saveState()
           break
         }
+        let chat
+        try { chat = await chatOf(g) } catch (e) { log(`Stock photos: could not look up ${g.name} (${e.message}); trying again at the next look.`); stopped = true; break outer }
+        if (!chat) { log(`Stock photos: ${g.name} is not on WhatsApp; skipping it for this run.`); skipGroups.add(g.id); continue }
         if (count > 0) await pause(PHOTO_GAP_MIN + Math.random() * (PHOTO_GAP_MAX - PHOTO_GAP_MIN))
         try {
-          await sock.sendMessage(g.id, { image: card, mimetype: 'image/jpeg' })
+          await sock.sendMessage(chat, { image: card, mimetype: 'image/jpeg' })
         } catch (e) {
           if (/not-authorized|forbidden|item-not-found|not.*participant/i.test(String(e.message))) {
             log(`Stock photos: this number cannot post in the group "${g.name}" (${e.message}); skipping that group for this run.`)
