@@ -1,6 +1,6 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readCartonList, type ListSheet } from '../../lib/inventory/carton-list-read'
+import { huNumber, readCartonList, type ListSheet } from '../../lib/inventory/carton-list-read'
 import { boxNeed, guardNegative, planCartonFixes, type PlanBox, type PlanCarton } from '../../lib/inventory/carton-fix-plan'
 
 const CARTON_A = 'PUG105GBRBR0610A339.500109202610101000000011'
@@ -44,6 +44,40 @@ describe('reading a Relaxo carton list', () => {
   test('the hyperlink of a cell is read when its text is not a label', () => {
     const r = readCartonList([sheet([[[CARTON_A], [`https://${box(6, 1)}/`, 'Box 1']]])])
     assert.equal(r.links.length, 1)
+  })
+})
+
+describe("reading Relaxo's own carton → pairs sheet (their reply, 15 Dec 2026)", () => {
+  const head = cells('basketErpId', 'basketName', 'basketHuCode', 'productErpId', 'productHuCode', 'mrp', 'ptd', 'Invoice_No', 'Carton_batch')
+  const row = (basket: string, hu: string, product: string, boxHu: string, mrp = '949.00') => cells(basket, basket, hu, product, boxHu, mrp, '632.65', 'RV0626413561', '0926R06MA0')
+
+  test('carton and box numbers (leading zeros dropped), article, colour, size and MRP; our own Cartons sheet is ignored', () => {
+    const r = readCartonList([
+      sheet([cells('Carton QR', 'Article'), cells(CARTON_A, 'PUG105G')], 'Cartons'),
+      sheet([head, row('SD1045G-IVIV0610', '0981092946', 'A1SD1045G-IVIV0008', '1010183633'), row('SD1045G-IVIV0610', '0981092946', 'A1SD1045G-IVIV0010', '0010183634')], 'CartonsToPairsDetails'),
+    ])
+    assert.deepEqual(r.problems, [])
+    assert.equal(r.cartons, 1)
+    assert.deepEqual(r.links.map((l) => [l.cartonKey, l.boxKey, l.articleCode, l.colourCode, l.sizeLabel, l.mrp]), [
+      ['carton-serial:981092946', 'box-serial:1010183633', 'SD1045G', 'IVIV', '8', 949],
+      ['carton-serial:981092946', 'box-serial:10183634', 'SD1045G', 'IVIV', '10', 949],
+    ])
+  })
+
+  test('unreadable rows are reported; the same box twice is counted once', () => {
+    const r = readCartonList([sheet([head, row('X', '0981092946', 'SD1045G-IVIV0008', '1'), row('X', '0981092946', 'A1SD1045G-IVIV0008', '1010183633'), row('X', '0981092946', 'A1SD1045G-IVIV0008', '1010183633')], 'Details')])
+    assert.equal(r.links.length, 1)
+    assert.equal(r.repeats, 1)
+    assert.equal(r.problems.length, 1)
+    assert.match(r.problems[0].message, /missing or not readable/)
+  })
+
+  test('huNumber: digits only, leading zeros dropped', () => {
+    assert.equal(huNumber('0981092946'), '981092946')
+    assert.equal(huNumber('981092946'), '981092946')
+    assert.equal(huNumber('19980957147'), '9980957147', 'an 11-digit QR number: its last 10 digits')
+    assert.equal(huNumber('12AB'), '')
+    assert.equal(huNumber(''), '')
   })
 })
 

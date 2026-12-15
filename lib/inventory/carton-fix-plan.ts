@@ -136,7 +136,8 @@ export function planCartonFixes(cartons: PlanCarton[], boxes: PlanBox[]): { cart
 
     // Sizes: Relaxo's boxes per SKU vs the pairs the carton put in stock (plus size fixes so far).
     const sizes: CartonPlanResult['sizes'] = []
-    if (c) {
+    // A carton waiting for the master has nothing in stock yet: no size rows (it is held anyway).
+    if (c && c.posted) {
       const listBySku = new Map<number, number>()
       for (const b of list) if (b.sku != null) listBySku.set(b.sku, (listBySku.get(b.sku) ?? 0) + 1)
       const skus = new Set<number>([...listBySku.keys(), ...Object.keys(c.counted).map(Number), ...Object.keys(c.sizeFixed).map(Number)])

@@ -13,7 +13,8 @@ import { sql } from 'drizzle-orm'
 import type { Actor, Db, DbOrTx } from '@/lib/db/types'
 import { audit } from '@/lib/audit'
 import { mainLocationId } from './ledger'
-import type { ListLink, ListReadResult, ListSheet } from './carton-list-read'
+import { huNumber, type ListLink, type ListReadResult, type ListSheet } from './carton-list-read'
+import { parseQr } from '@/lib/qr/parser'
 import { guardNegative, planCartonFixes, type BoxState, type PlannedMove, type Vec } from './carton-fix-plan'
 import { balancesAndSizes, loadAll, lockSkus, postMoves, settleFixes, skusOf, type Loaded } from './carton-list-settle'
 
@@ -85,9 +86,31 @@ export interface SaveResult {
   cartons: number
 }
 
-export async function saveCartonList(db: Db, actor: Actor, fileName: string, read: ListReadResult): Promise<SaveResult> {
-  if (!read.links.length) return { added: 0, already: 0, conflicts: [], cartons: 0 }
+/**
+ * Relaxo's own file gives carton numbers, not QR text ("carton-serial:<n>"): each becomes the counted
+ * carton's key, found by the number at the end of its QR (leading zeros ignored). A carton not counted
+ * yet keeps "carton-serial:<n>"; counting it later re-keys its boxes (stocktake-carton.ts). 1 read.
+ */
+async function resolveCartonNumbers(tx: DbOrTx, links: ListLink[]): Promise<ListLink[]> {
+  if (!links.some((l) => l.cartonKey.startsWith('carton-serial:'))) return links
+  const rows = (await tx.execute<{ raw: string; key: string }>(sql`
+    SELECT c."rawInput" AS raw, c."dedupeKey" AS key FROM carton_receipts c WHERE c.status = 'active' AND ${CARTON_ROW}`)).rows
+  const byNumber = new Map<string, { raw: string; key: string }>()
+  for (const r of rows) {
+    const n = huNumber(String(parseQr(r.raw).fields.serial?.value ?? ''))
+    if (n) byNumber.set(n, r)
+  }
+  return links.map((l) => {
+    if (!l.cartonKey.startsWith('carton-serial:')) return l
+    const c = byNumber.get(l.cartonKey.slice('carton-serial:'.length))
+    return c ? { ...l, cartonKey: c.key, cartonRaw: c.raw.trim() } : l
+  })
+}
+
+export async function saveCartonList(db: Db, actor: Actor, fileName: string, readIn: ListReadResult): Promise<SaveResult> {
+  if (!readIn.links.length) return { added: 0, already: 0, conflicts: [], cartons: 0 }
   return db.transaction(async (tx) => {
+    const read = { ...readIn, links: await resolveCartonNumbers(tx, readIn.links) }
     const imp = await tx.execute<{ id: number }>(sql`
       INSERT INTO carton_box_imports ("fileName", "userId", "userName") VALUES (${fileName.slice(0, 200)}, ${actor.id}, ${actor.name}) RETURNING id`)
     const importId = Number(imp.rows[0].id)

@@ -132,4 +132,45 @@ describe('carton lists from Relaxo (integration)', { skip: !harnessEnabled() && 
     const c = (await cartonListCheck(h.db)).cartons.find((x) => x.raw === CARTON_P)!
     assert.deepEqual(c.pending, { carton: -1, scanned: 0, unscanned: 0 }, 'the sold box still waits for an admin')
   })
+
+  test("Relaxo's own file: by carton and box numbers (9-digit carton QR number, leading zeros); counted twice; box scan moves; carton counted later", async () => {
+    // Carton QRs ending in a 9-digit number; Relaxo writes 10 digits with a leading 0.
+    const CARTON_9 = 'PUG105GBRBR0607A339.50010920261010981092946'
+    const CARTON_LATER = 'PUG105GBRBR0607A339.50010920261010981092947'
+    const head = ['basketErpId', 'basketName', 'basketHuCode', 'productErpId', 'productHuCode', 'mrp'].map((x) => [x])
+    const r = (hu: string, size: number, boxHu: string) => ['PUG105G-BRBR0607', 'PUG105G-BRBR0607', hu, `A1PUG105G-BRBR${String(size).padStart(4, '0')}`, boxHu, '339.50'].map((x) => [x])
+    const relaxo = (rows: string[][][]) => readCartonList([{ name: 'CartonsToPairsDetails', rows: [head, ...rows] }])
+
+    assert.equal((await count(CARTON_9, [{ size: '6', pairs: 1 }, { size: '7', pairs: 1 }])).status, 'counted')
+    // Box 6/91 scanned loose before the list came (its QR serial = Relaxo's box number).
+    assert.equal((await recordBoxScan(h.db, admin, { clientEventId: randomUUID(), rawInput: box(6, 91) })).status, 'saved')
+    const before6 = await bal('6', 'carton')
+
+    const saved = await saveCartonList(h.db, admin, 'relaxo.xlsx', relaxo([r('0981092946', 6, '1006100091'), r('0981092946', 7, '1006100092'), r('0981092947', 6, '1006100093')]))
+    assert.deepEqual([saved.added, saved.cartons], [3, 2])
+    const keys = (await h.db.execute<{ k: string }>(sql`SELECT DISTINCT "cartonKey" k FROM carton_boxes WHERE "boxKey" LIKE 'box-serial:%' ORDER BY 1`)).rows.map((x) => x.k)
+    assert.deepEqual(keys, ['carton-serial:981092947', `carton:${CARTON_9}`], 'the counted carton is found by its number; the other waits under its number')
+
+    const c = (await cartonListCheck(h.db)).cartons.find((x) => x.raw === CARTON_9)!
+    assert.deepEqual(c.states, { counted_twice: 1, inside: 1 })
+    assert.deepEqual(c.pending, { carton: -1, scanned: 0, unscanned: 0 })
+    await applyCartonFixes(h.db, admin) // (also applies fixes earlier tests left waiting: size 7 is read after it)
+    assert.equal(await bal('6', 'carton') - before6, -1)
+    const before7 = await bal('7', 'carton'), scanned7 = await bal('7', 'scanned')
+
+    // A box of it scanned now: found by its number, moves out of the carton.
+    const s7 = await recordBoxScan(h.db, admin, { clientEventId: randomUUID(), rawInput: box(7, 92) })
+    assert.ok(s7.status === 'saved' && s7.fromCarton === true)
+    assert.deepEqual([await bal('7', 'carton') - before7, await bal('7', 'scanned') - scanned7], [-1, 1])
+
+    // The other carton counted later: the card shows Relaxo's list (found by number) and counting takes it over.
+    const ask = await checkStocktakeCarton(h.db, CARTON_LATER)
+    assert.ok(ask.status === 'confirm' && ask.relaxo?.usable && ask.relaxo.pairs === 1)
+    const later = await countStocktakeCarton(h.db, admin, { rawInput: CARTON_LATER, clientEventId: randomUUID(), flag: null, answer: { fromList: true } })
+    assert.ok(later.status === 'counted' && later.pairs === 1)
+    const moved = (await h.db.execute<{ k: string }>(sql`SELECT "cartonKey" k FROM carton_boxes WHERE "boxKey" = 'box-serial:1006100093'`)).rows[0].k
+    assert.equal(moved, `carton:${CARTON_LATER}`)
+    const cl = (await cartonListCheck(h.db)).cartons.find((x) => x.raw === CARTON_LATER)!
+    assert.deepEqual([cl.how, cl.held, cl.states], ['stocktake', null, { inside: 1 }])
+  })
 })

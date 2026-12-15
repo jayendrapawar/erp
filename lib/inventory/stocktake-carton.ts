@@ -50,7 +50,8 @@ import { addArticleFromCarton, CartonArticleError, segmentFromCode, type CartonA
 import { mainLocationId } from './ledger'
 import { sessionStamp } from './stocktake-sessions'
 import { CARTON_PAIRS, CARTON_WAITING } from './waiting-cartons'
-import { settleFixes } from './carton-list-settle'
+import { BOX_NO, settleFixes } from './carton-list-settle'
+import { huNumber } from './carton-list-read'
 
 const NORM = (col: unknown) => sql`upper(regexp_replace(btrim(${col}), '\\s+', ' ', 'g'))`
 const J = (v: unknown) => JSON.stringify(v)
@@ -115,7 +116,11 @@ export type StocktakeCount =
   | { status: 'duplicate'; label: string; message: string }
   | { status: 'rejected'; message: string }
 
-interface ReadLabel { art: string; col: string; from: string; to: string; pack: string; mrp: number | null; key: string; label: string; sizes: string[] }
+interface ReadLabel {
+  art: string; col: string; from: string; to: string; pack: string; mrp: number | null; key: string; label: string; sizes: string[]
+  /** Where a box list from Relaxo's file (by carton number, no QR text) waits for this carton; = key when no number. */
+  listKey: string
+}
 
 function readLabel(raw: string): { ok: false; message: string } | ({ ok: true } & ReadLabel) {
   const p = parseQr(String(raw ?? '').trim())
@@ -131,6 +136,7 @@ function readLabel(raw: string): { ok: false; message: string } | ({ ok: true } 
   return {
     ok: true, art, col, from, to, pack, mrp: p.fields.mrp?.value ?? null,
     key: p.dedupeKey ?? `raw:${p.payload}`,
+    listKey: (() => { const n = huNumber(String(p.fields.serial?.value ?? '')); return n ? `carton-serial:${n}` : (p.dedupeKey ?? `raw:${p.payload}`) })(),
     label: `${art} ${col} ${from === to ? from : `${from}–${to}`}${pack ? ` ${pack}` : ''}`,
     sizes: range.ok ? range.sizes : from === to ? [from] : [from, to],
   }
@@ -186,15 +192,18 @@ async function cartonFacts(db: DbOrTx, l: ReadLabel): Promise<Facts & { division
       ${lastUsedSql(sql`${l.art}::text`, sql`${l.from}::text`, sql`${l.to}::text`)} AS "lastUsedId",
       CASE WHEN NOT art.known THEN (SELECT json_agg(json_build_object('id', a.id, 'color', a.color) ORDER BY a.color) FROM articles a
         WHERE ${NORM(sql`a."artCode"`)} = ${l.art} AND a.active AND btrim(a."colorCode") = '') END AS "pendingColours",
-      CASE WHEN EXISTS (SELECT 1 FROM carton_boxes b WHERE b."cartonKey" = ${l.key}) THEN json_build_object(
+      CASE WHEN EXISTS (SELECT 1 FROM carton_boxes b WHERE b."cartonKey" IN (${l.key}, ${l.listKey})) THEN json_build_object(
         'sizes', (SELECT json_agg(json_build_object('size', x.size, 'pairs', x.pairs, 'out', x.out)) FROM (
           SELECT b."sizeLabel" AS size, count(*)::int AS pairs, count(*) FILTER (WHERE
-                   EXISTS (SELECT 1 FROM scan_events e WHERE e.purpose = 'stocktake' AND e."dedupeKey" = b."boxKey" AND e.status = 'active' AND e.resolution = 'resolved')
-                OR EXISTS (SELECT 1 FROM bill_scans s WHERE s."dedupeKey" = b."boxKey" AND s.status = 'active' AND s."postedAt" IS NOT NULL)
-                OR EXISTS (SELECT 1 FROM carton_receipts r WHERE r."dedupeKey" = b."boxKey" AND r.status = 'active' AND r."postedAt" IS NOT NULL))::int AS out
-          FROM carton_boxes b WHERE b."cartonKey" = ${l.key} AND b."articleCode" = ${l.art} AND b."colourCode" = ${l.col}
+                   EXISTS (SELECT 1 FROM scan_events e WHERE e.purpose = 'stocktake' AND e.status = 'active' AND e.resolution = 'resolved'
+                             AND e."dedupeKey" LIKE 'box:%' AND ${BOX_NO(sql`e."dedupeKey"`)} = ${BOX_NO(sql`b."boxKey"`)})
+                OR EXISTS (SELECT 1 FROM bill_scans s WHERE s.status = 'active' AND s."postedAt" IS NOT NULL
+                             AND s."dedupeKey" LIKE 'box:%' AND ${BOX_NO(sql`s."dedupeKey"`)} = ${BOX_NO(sql`b."boxKey"`)})
+                OR EXISTS (SELECT 1 FROM carton_receipts r WHERE r.status = 'active' AND r."postedAt" IS NOT NULL
+                             AND r."dedupeKey" LIKE 'box:%' AND ${BOX_NO(sql`r."dedupeKey"`)} = ${BOX_NO(sql`b."boxKey"`)}))::int AS out
+          FROM carton_boxes b WHERE b."cartonKey" IN (${l.key}, ${l.listKey}) AND b."articleCode" = ${l.art} AND b."colourCode" = ${l.col}
           GROUP BY b."sizeLabel") x),
-        'other', (SELECT count(*)::int FROM carton_boxes b WHERE b."cartonKey" = ${l.key} AND (b."articleCode" <> ${l.art} OR b."colourCode" <> ${l.col}))) END AS relaxo
+        'other', (SELECT count(*)::int FROM carton_boxes b WHERE b."cartonKey" IN (${l.key}, ${l.listKey}) AND (b."articleCode" <> ${l.art} OR b."colourCode" <> ${l.col}))) END AS relaxo
     FROM art`)
   return r.rows[0]
 }
@@ -371,6 +380,10 @@ export async function countStocktakeCarton(db: Db, actor: Actor, input: Stocktak
         ON CONFLICT DO NOTHING RETURNING id`)
       if (!ins.rows[0]) return { status: 'duplicate', label: l.label, message: 'Already counted (scanned twice at the same moment).' } as const
       const receiptId = Number(ins.rows[0].id)
+      // A box list from Relaxo's file waiting under this carton's number now belongs to this carton.
+      if (l.listKey !== l.key) {
+        await tx.execute(sql`UPDATE carton_boxes SET "cartonKey" = ${l.key}, "cartonRaw" = ${String(input.rawInput).trim()} WHERE "cartonKey" = ${l.listKey}`)
+      }
       if (waiting) {
         await audit(tx, { actor, action: 'carton.stocktake_waiting', entityType: 'carton_receipt', entityId: receiptId, after: { label: l.label, assortmentId, sizes, pairs, sessionId: stamp?.sessionId ?? null } })
         return { status: 'counted', receiptId, label: l.label, pairs, sizes, replay: false, waiting: true } as const
