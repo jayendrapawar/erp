@@ -1,6 +1,7 @@
 'use server'
 
 import { stampBillLineHsn } from '@/lib/billing/bill-number'
+import { repeatedBill } from '@/lib/billing/bill-repeat'
 import { billingPartyFor, cancelSaleBill, cleanWalkIn, freezeSaleBill, isTaxType, notInMasterMessage, type TaxType, type WalkIn } from '@/lib/billing/sale-bill'
 import type { BillRates } from '@/lib/billing/bill-totals'
 import { applyAdvance } from '@/lib/payments/payments'
@@ -129,7 +130,8 @@ export async function billOrder(
   lines: { artNumber: string; mrp: number; qty: number; disc?: number | null }[],
   lineDiscPct: number,
   /** walkIn: a Cash order (lib/orders/bill-as.ts) billed on the walk-in counter, paid at once, not on the party's ledger. */
-  opts: { taxType?: TaxType; walkIn?: WalkIn; packed?: { itemId: number; qty: number }[]; rates?: BillRates; pickerId?: string; bundles?: number | null; cartons?: number | null } = {},
+  /** seenStatus: the order's status when the biller opened it (audit BIZ-01): a repeat of a bill just made returns that bill. */
+  opts: { taxType?: TaxType; walkIn?: WalkIn; packed?: { itemId: number; qty: number }[]; rates?: BillRates; pickerId?: string; bundles?: number | null; cartons?: number | null; seenStatus?: string } = {},
 ): Promise<StockOutCounts & { skipped: number; billNo: string; taxType: TaxType; totals: BillTotalsPaise; walkIn: boolean }> {
   const actor = await biller()
   if (opts.taxType !== undefined && !isTaxType(opts.taxType)) throw new Error('Unknown bill type.')
@@ -140,6 +142,19 @@ export async function billOrder(
     const o = await billingPartyFor(tx, orderId)
     if (!o) throw new Error('Order not found.')
     if (['cancelled', 'dispatched', 'delivered'].includes(o.status)) throw new Error(`This order is ${o.status}.`)
+    const clean = lines
+      .map((l) => {
+        const d = l.disc == null ? NaN : Number(l.disc)
+        const disc = Number.isFinite(d) && d >= 0 && d <= 100 ? Math.round(d * 100) / 100 : pct
+        return { artNumber: String(l.artNumber ?? '').trim(), mrp: Math.max(0, Math.round(Number(l.mrp) * 100) / 100 || 0), qty: Math.floor(Number(l.qty)), disc }
+      })
+      .filter((l) => l.artNumber && l.qty > 0)
+    // Billed already although the biller opened it unbilled: a repeated request gets the bill it made;
+    // a different bill (someone else billed it) is refused. Nothing is written either way.
+    if (o.status === 'billed' && opts.seenStatus != null && opts.seenStatus !== 'billed') {
+      const prev = await repeatedBill(tx, orderId, { lines: clean, walkIn: !!walk, taxType: walk ? null : (opts.taxType ?? o.taxType) })
+      if (prev) return { scanned: 0, carton: 0, unscanned: 0, unscanned_dispatch: 0, skipped: 0, billNo: prev.billNo, taxType: prev.taxType, totals: prev.totals, walkIn: prev.walkIn }
+    }
     if (!walk && (!o.retailerId || !o.taxType)) throw new Error(notInMasterMessage(o.shopkeeperName))
     if (opts.packed && !o.isEmergency) throw new Error('Only orders sent straight to billing are billed as scanned.')
     // No picker on the order (nobody claimed it or was assigned): the biller names who picked it
@@ -153,13 +168,6 @@ export async function billOrder(
     // Pairs received per order line; what was not received stays marked on the order.
     if (opts.packed?.length) await recordReceivedPairs(tx, actor, orderId, opts.packed)
     await tx.delete(billLines).where(eq(billLines.orderId, orderId))
-    const clean = lines
-      .map((l) => {
-        const d = l.disc == null ? NaN : Number(l.disc)
-        const disc = Number.isFinite(d) && d >= 0 && d <= 100 ? Math.round(d * 100) / 100 : pct
-        return { artNumber: String(l.artNumber ?? '').trim(), mrp: Math.max(0, Math.round(Number(l.mrp) * 100) / 100 || 0), qty: Math.floor(Number(l.qty)), disc }
-      })
-      .filter((l) => l.artNumber && l.qty > 0)
     if (!clean.length) throw new Error('No items on this bill.')
     await tx.insert(billLines).values(clean.map((l) => ({ orderId, artNumber: l.artNumber, mrp: String(l.mrp), qty: l.qty, lineDiscPct: String(l.disc) })))
     // Official bill number, frozen amounts and the ledger entry; HSN on each line — same transaction.
