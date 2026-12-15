@@ -226,3 +226,8 @@
 /* "Skip to content": the first Tab stop, shown only when it has the focus. */
 .skip-link { position: fixed; left: 12px; top: -48px; z-index: 100; transition: top 0.1s; }
 .skip-link:focus { top: 12px; }
+
+/* Busy bar (components/busy-bar.tsx): a runner moving across the top while a tap waits for the server. */
+@keyframes busy-bar-run { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+.busy-bar-runner { animation: busy-bar-run 1.1s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .busy-bar-runner { animation-duration: 2.5s; } }
