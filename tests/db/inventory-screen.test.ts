@@ -49,6 +49,16 @@ describe('inventory screen: stock, value, movements, corrections (integration)',
     assert.equal((await listStock(h.db, { division: 'Sparx' })).total, 0)
   })
 
+  test('stock list carries the main photo (lowest sortOrder; shared url#CODE trimmed); none = null', async () => {
+    assert.equal((await listStock(h.db, { articleId })).rows[0].photo, null)
+    await h.db.execute(sql`INSERT INTO article_photos ("articleId", url, pathname, "sortOrder") VALUES
+      (${articleId}, 'https://blob.test/catalogue/b.webp', 'catalogue/b.webp', 2),
+      (${articleId}, 'https://blob.test/catalogue/a.webp#PUGN42G', 'catalogue/a.webp', 1)`)
+    assert.equal((await listStock(h.db, { articleId })).rows[0].photo, 'https://blob.test/catalogue/a.webp')
+    assert.equal((await listStock(h.db, { articleId: unrelatedId })).rows[0].photo, null)
+    await h.db.execute(sql`DELETE FROM article_photos WHERE "articleId" = ${articleId}`)
+  })
+
   test('correction adds unscanned pairs, valued at the size\'s average MRP; retry posts once', async () => {
     const requestId = randomUUID()
     assert.deepEqual(await correct(sku6, 3, 'found in back room', requestId), { posted: true, pairsNow: 5 })
