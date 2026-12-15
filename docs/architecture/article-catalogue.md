@@ -1,7 +1,7 @@
 # Article catalogue: Article → Variant → SKU
 
 Status: implemented on development (migration 0003, 18 Nov 2026).
-Production: rehearsed, not released (see `docs/runbooks/production-release.md`).
+Production: rehearsed, not released (see `docs/runbooks/2026-11-18-first-release.md`).
 
 **Owner decision, 18 Nov 2026:** the article master starts from the approved Sparx list only.
 The old hand-entered rows (other brands, wrong codes, duplicates) were cleared on development
