@@ -86,14 +86,20 @@ WhatsApp logs the PC out (it was removed from Linked devices, or the phone was o
 
 4. Run `npm start`. A QR code appears here, in `qr.png` and in Master → Settings. Scan it as in
    step 3 above. The window then shows `WhatsApp connected as +91…`.
-5. Start it with Windows: run `powershell -ExecutionPolicy Bypass -File install-startup.ps1`.
-   This adds a task that starts the sender hidden whenever you sign in to this PC.
+5. Start it with Windows (15 Dec 2026): put a shortcut to `start-sender.cmd` in the Startup folder
+   (Win+R → `shell:startup` → right-click → New → Shortcut → this folder's `start-sender.cmd`; in its
+   Properties set Run: Minimized). It then opens minimized whenever you sign in. `start-sender.cmd`
+   starts the sender again 30 s after a crash, and stops when another copy is already running, so it
+   never sends twice. (The old hidden scheduled task, install-startup.ps1, was removed: Windows
+   Defender flags hidden start-up tasks.)
 
 ## Everyday
 
 - **Log:** `sender.log` in this folder shows what went out and any problems.
-- **Stop it:** Task Manager → end the `node.exe` process running `sender.mjs`, or run
-  `schtasks /End /TN "Shayona WhatsApp sender"`.
+- **Stop it:** close the "Shayona WhatsApp sender" window (or Task Manager → end the `node.exe`
+  running `sender.mjs`). **Stop it starting with Windows:** delete the shortcut from `shell:startup`.
+- **Laptop asleep or off:** nothing is sent meanwhile; everything waits (up to 30 days) and goes out
+  when it is back, in sending hours.
 - **Its own files (never commit them):**
   - `state.json`: settings from the app, including the Gmail password.
   - `auth/`: the WhatsApp login.
