@@ -28,3 +28,13 @@ export function otherMobileFor(typed: string | null | undefined, partyKeys: stri
   if (new Set(partyKeys).size > 1) return { ok: false, error: "Another number works for one party's bills at a time." }
   return { ok: true, mobile }
 }
+
+/**
+ * A mobile written inside other text: old parties carry it in the name, "APESVAR FOOTWEAR(ARJUN)9725154759"
+ * (owner, 15 Dec 2026: the bill's WhatsApp box is filled with the party's number when there is one).
+ * Only a whole 10-digit mobile (optionally +91 / 0 before it, one space or dash in the middle) counts.
+ */
+export function mobileInText(text: string): string {
+  const m = /(?<!\d)(?:\+?91[\s-]?|0)?([6-9]\d{4}[\s-]?\d{5})(?!\d)/.exec(String(text ?? ''))
+  return m ? m[1].replace(/[\s-]/g, '') : ''
+}

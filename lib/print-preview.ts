@@ -44,3 +44,24 @@ export function openPrintPreview(title: string): PrintPreviewHandle {
 
 export function closePrintPreview() { emit(null) }
 export function currentPrintPreview(): PrintPreviewState | null { return current }
+
+/**
+ * Print the page in a preview frame. Chrome's "Save as PDF" names the file from the tab's title, not
+ * the frame's, so the tab takes the page's title while the print dialog is open ("Om Shoes - Bill
+ * S117.pdf"; owner, 15 Dec 2026) and gets its own back after.
+ */
+export function printFrame(w: Window) {
+  const before = document.title
+  let title = ''
+  try { title = w.document.title } catch { /* another origin: keep the tab's title */ }
+  let back = false
+  const restore = () => { if (!back) { back = true; document.title = before } }
+  if (title) {
+    document.title = title
+    w.addEventListener('afterprint', restore, { once: true })
+    // print() waits for the dialog on a PC; a phone may return at once, so afterprint (or a minute) puts it back.
+    setTimeout(restore, 60_000)
+  }
+  w.focus()
+  w.print()
+}

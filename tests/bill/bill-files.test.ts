@@ -17,9 +17,12 @@ function bill(no: string, over: Partial<BillForFile> = {}): BillForFile {
   }
 }
 
-test('file names: one bill, several bills, odd characters dropped', () => {
-  assert.equal(billFileName([bill('S117')]), 'Bill-S117.pdf')
-  assert.equal(billFileName([bill('S117'), bill('S118'), bill('S/120')]), 'Bills-S117-S120.pdf')
+test('file names: party name and bill no. (owner, 15 Dec 2026)', () => {
+  assert.equal(billFileName([bill('S117')]), 'Om Shoes - Bill S117.pdf')
+  assert.equal(billFileName([bill('S117'), bill('S118'), bill('S/120')]), 'Om Shoes - Bills S117, S118, S-120.pdf')
+  assert.equal(billFileName([bill('S117'), bill('S118'), bill('S119'), bill('S130')]), 'Om Shoes - Bills S117 to S130.pdf')
+  assert.equal(billFileName([bill('S117'), bill('S118', { party: 'Raj Footwear' })]), 'Bills S117, S118 (2 parties).pdf')
+  assert.equal(billFileName([bill('W5', { party: 'A/B: "Shoe" *House*?' })]), 'A-B Shoe House - Bill W5.pdf')
 })
 
 test('ids: numbers only, once each', () => {

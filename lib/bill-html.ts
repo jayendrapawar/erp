@@ -23,6 +23,7 @@ import { DEFAULT_BILL_TEMPLATE, normalizeBillTemplate, templateForBill, type Bil
 import { amountsFromLines, rupees, type BillAmounts } from './billing/bill-amounts'
 import { hasItemDiscounts, lineDiscOf, ratePaise } from './billing/bill-totals'
 import { cleanBundles, cleanCartons, packagesLabel } from './billing/bundles'
+import { billTitle } from './billing/bill-file-name'
 
 // ─── Public interfaces ────────────────────────────────────────────────────────
 
@@ -405,7 +406,7 @@ for(var b=0;b<bills.length;b++){(function(bill){
 export function buildInvoiceHtml(o: BuildInvoiceOptions): string {
   const t = normalizeBillTemplate(o.template ?? DEFAULT_BILL_TEMPLATE)
   const isA5 = (o.pageSize ?? t.defaultPageSize) === 'A5'
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Bill ${esc(o.order.orderNumber)} — ${esc(o.vendor.name)}</title>
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(billsTitle([o]))}</title>
 <style>${css(isA5)}</style></head><body>${billBody(o, t)}<script>${PAGINATE_JS}</script></body></html>`
 }
 
@@ -430,9 +431,12 @@ export async function transliterateToHindi(name: string): Promise<string | null>
   }
 }
 
-/** The print preview's title for these bills. */
-export const billsTitle = (bills: Array<{ order: { orderNumber: string; billNo?: string | null } }>) =>
-  bills.length === 1 ? `Bill ${bills[0].order.billNo || bills[0].order.orderNumber}` : `Bills (${bills.length})`
+/**
+ * The print page's title: the party name and bill no., "Om Shoes - Bill S117" (owner, 15 Dec 2026).
+ * Chrome's "Save as PDF" names the file from it (components/print-preview-host.tsx, bill-preview-dialog.tsx).
+ */
+export const billsTitle = (bills: Array<{ vendor: { name: string }; order: { orderNumber: string; billNo?: string | null } }>) =>
+  billTitle(bills.map(b => ({ no: b.order.billNo || b.order.orderNumber, party: b.vendor.name })))
 
 /**
  * Show one or more bills in the print preview (lib/print-preview.ts) and print from there (3 Dec
@@ -454,7 +458,7 @@ export async function printInvoices(bills: Array<BuildInvoiceOptions>, config?: 
     ...b, template: t, pageSize, billType: config?.billType ?? b.billType ?? 'city',
     vendor: { ...b.vendor, nameHindi: b.vendor.nameHindi ?? hindi.get(b.vendor.name) ?? null },
   }, t)).join('\n')
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${bills.length === 1 ? `Bill ${esc(bills[0].order.orderNumber)}` : `Bills (${bills.length})`}</title>
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(billsTitle(bills))}</title>
 <style>${css(pageSize === 'A5')}</style></head><body>${body}<script>${PAGINATE_JS}</script></body></html>`
   // The page script lays the bill out into pages as it loads; the preview enables Print after that.
   target.show(html)

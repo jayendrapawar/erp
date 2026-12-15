@@ -8,7 +8,7 @@ import {
 } from 'react'
 import { fuzzyFilter } from '@/lib/fuzzy'
 import { useScanForwarder } from '@/lib/shortcuts'
-import { buildInvoiceHtml } from '@/lib/bill-html'
+import { billsTitle, buildInvoiceHtml } from '@/lib/bill-html'
 import { openPrintPreview } from '@/lib/print-preview'
 import { getBillTemplate } from '@/app/actions/bill-template'
 import type { BillTemplate } from '@/lib/bill-template'
@@ -1132,7 +1132,7 @@ export function BillingScannerPage({ vendors, articles = [], onBillGenerated, pi
       template:    billTemplate,
     })
 
-    openPrintPreview(`Bill — ${selectedVendor.name}`).show(html)
+    openPrintPreview(billsTitle([{ vendor: selectedVendor, order: { orderNumber: '' } }])).show(html)
   }
 
   // Per-unit column discount — user-configurable via the Bill tab input

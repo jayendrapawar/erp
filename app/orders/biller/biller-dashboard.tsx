@@ -1024,7 +1024,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
     // The print preview opens at once ("Preparing…"; 3 Dec 2026 — before: a pop-up window). Then load
     // every selected bill's saved lines and amounts (ONE query) — the saved bill is what prints, with
     // its own discount, GST and total — and show it; Print is pressed in the preview.
-    const win = openPrintPreview(billsTitle(orders.map(o => ({ order: { orderNumber: o.orderNumber, billNo: o.billNo } }))))
+    const win = openPrintPreview(billsTitle(orders.map(o => ({ vendor: { name: o.shopkeeperName }, order: { orderNumber: o.orderNumber, billNo: o.billNo } }))))
     try {
       const saved = await getBillsForPrint(orders.map(o => o.id))
       const bills = orders.map((o) => {

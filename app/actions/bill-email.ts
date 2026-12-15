@@ -11,7 +11,7 @@ import { audit } from '@/lib/audit'
 import { BillEmailError, SETTING_BILL_EMAIL_SENDER, getSenderInfo, saveSender, sendMail, senderFromSetting, type SenderInfo } from '@/lib/bill-email'
 import { SETTING_BILL_TEMPLATE, normalizeBillTemplate, type BillTemplate } from '@/lib/bill-template'
 import { rupees } from '@/lib/billing/bill-amounts'
-import { BillFileError, billDate, billPdfs, cleanBillIds, inr, loadBillsForFile } from '@/lib/billing/bill-files'
+import { BillFileError, billDate, billFileName, billPdfs, cleanBillIds, inr, loadBillsForFile } from '@/lib/billing/bill-files'
 import { parseEmailList } from '@/lib/email-address'
 import { wakeWhatsAppSender } from '@/lib/payments/whatsapp'
 
@@ -146,7 +146,7 @@ async function sendBills(u: SessionUser, input: { orderIds: number[]; to: string
     to, fromName: template.shopName, subject,
     text: `Dear ${party},\n\nPlease find attached ${one ? 'your bill' : 'your bills'}:\n${listText}\n\nRegards,\n${template.shopName}${contact ? `\n${contact}` : ''}`,
     html: `<p>Dear ${escapeHtml(party)},</p><p>Please find attached ${one ? 'your bill' : 'your bills'}:</p><table style="border-collapse:collapse;font-size:14px">${listHtml}</table><p>Regards,<br><b>${escapeHtml(template.shopName)}</b>${contact ? `<br>${escapeHtml(contact)}` : ''}</p>`,
-    attachments: prepared.map((x) => ({ filename: `Bill-${x.no.replace(/[^A-Za-z0-9-]/g, '')}.pdf`, content: Buffer.from(x.pdf), contentType: 'application/pdf' })),
+    attachments: prepared.map((x) => ({ filename: billFileName([x.b]), content: Buffer.from(x.pdf), contentType: 'application/pdf' })),
   })
 
   // Remember the address for next time (one retailer only), then record the send.

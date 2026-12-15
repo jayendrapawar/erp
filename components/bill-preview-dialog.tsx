@@ -11,6 +11,7 @@ import type { BillAmounts } from '@/lib/billing/bill-amounts'
 import { buildInvoiceHtml, transliterateToHindi, type MrpLine, type PageSize } from '@/lib/bill-html'
 import type { BillTemplate } from '@/lib/bill-template'
 import { DialogKeys } from '@/components/dialog-keys'
+import { printFrame } from '@/lib/print-preview'
 import { BillWhatsAppDialog, downloadBillPdf } from '@/components/bill-whatsapp-dialog'
 
 export interface PreviewBill {
@@ -100,8 +101,7 @@ export function BillPreviewDialog({ bill, template, defaultPageSize, fallbackLin
   function print() {
     const w = frame.current?.contentWindow
     if (!w) return
-    w.focus()
-    w.print()
+    printFrame(w)
   }
 
   return (
