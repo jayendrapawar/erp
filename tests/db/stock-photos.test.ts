@@ -69,6 +69,7 @@ describe('stock photos (integration)', { skip: !harnessEnabled() && 'set TEST_DB
     assert.deepEqual(list.map((i) => `${i.name} ${i.color}`), ['PU-50 Pink', 'SS-101 Black', 'SS-303 White'])
     const ss101 = list.find((i) => i.name === 'SS-101')!
     assert.deepEqual(ss101.ranges.map((r) => [r.inStock, r.arriving, r.mrp]), [[['6', '7'], ['8', '9'], 549]])
+    assert.deepEqual(ss101.ranges[0].stock, [{ size: '6', pairs: 3, byMrp: [] }, { size: '7', pairs: 2, byMrp: [] }]) // hand counts: no label MRP
     assert.equal(ss101.photo, 'https://x.test/inStock.webp')
     assert.equal(ss101.discountPct, null)
     const pu50 = list.find((i) => i.name === 'PU-50')!
@@ -120,5 +121,7 @@ describe('stock photos (integration)', { skip: !harnessEnabled() && 'set TEST_DB
     const it = (await buildStockPhotoList(h.db)).find((i) => i.name === 'SS-505')!
     assert.deepEqual(it.ranges[0].inStock, ['6', '8'])
     assert.deepEqual(it.ranges[0].oldMrp, [{ mrp: 449, sizes: ['6'] }])
+    // Pairs per size by label MRP (for the details sheet): size 6 = the two old boxes, size 8 = one new.
+    assert.deepEqual(it.ranges[0].stock, [{ size: '6', pairs: 2, byMrp: [{ mrp: 449, pairs: 2 }] }, { size: '8', pairs: 1, byMrp: [{ mrp: 499, pairs: 1 }] }])
   })
 })

@@ -8,16 +8,16 @@ import { cleanPhotoSettings, normalizePhotoSettings, photoDue, photoDues } from 
 
 const item = (o: Partial<StockPhotoItem> & { key: string }): StockPhotoItem => ({
   name: o.key, color: 'Black', division: 'Sparx', photo: 'https://x.test/p.webp', photoW: 800, photoH: 600, discountPct: null,
-  ranges: [{ code: 'C1', segment: 'Gents', type: 'Sandal', mrp: 499, inStock: ['6', '7'], arriving: [], oldMrp: [] }],
+  ranges: [{ code: 'C1', segment: 'Gents', type: 'Sandal', mrp: 499, inStock: ['6', '7'], arriving: [], oldMrp: [], stock: [] }],
   ...o,
 })
 
 const a = item({ key: 'A' })
-const b = item({ key: 'B', division: 'Flite', ranges: [{ code: 'C2', segment: 'Ladies', type: 'Slipper', mrp: 199, inStock: ['5'], arriving: [], oldMrp: [] }], discountPct: 10 })
-const c = item({ key: 'C', division: 'Flite', ranges: [{ code: 'C3', segment: 'Ladies', type: null, mrp: 299, inStock: [], arriving: ['4', '5'], oldMrp: [] }] })
+const b = item({ key: 'B', division: 'Flite', ranges: [{ code: 'C2', segment: 'Ladies', type: 'Slipper', mrp: 199, inStock: ['5'], arriving: [], oldMrp: [], stock: [] }], discountPct: 10 })
+const c = item({ key: 'C', division: 'Flite', ranges: [{ code: 'C3', segment: 'Ladies', type: null, mrp: 299, inStock: [], arriving: ['4', '5'], oldMrp: [], stock: [] }] })
 
 test('choice: one quick choice, narrowed by division / segment / type on the same range, minus left-out photos', () => {
-  const old = item({ key: 'D', ranges: [{ code: 'C4', segment: 'Gents', type: 'Shoes', mrp: 999, inStock: ['8'], arriving: [], oldMrp: [{ mrp: 899, sizes: ['8'] }] }] })
+  const old = item({ key: 'D', ranges: [{ code: 'C4', segment: 'Gents', type: 'Shoes', mrp: 999, inStock: ['8'], arriving: [], oldMrp: [{ mrp: 899, sizes: ['8'] }], stock: [] }] })
   const items = [a, b, c, old]
   const pick = (p: Partial<typeof ALL_PICKS>) => items.filter((i) => matchesPicks(i, { ...ALL_PICKS, ...p })).map((i) => i.key)
   assert.deepEqual(pick({}), ['A', 'B', 'C', 'D'])
@@ -59,7 +59,7 @@ test('new arrivals: new photo, a size back in stock, newly on order or a new MRP
   assert.equal(isNewOrChanged(item({ key: 'A', ranges: [{ ...a.ranges[0], mrp: 549 }] }), before), true)
   // Arrived: the sizes that were arriving are now in stock.
   const was = sigOf(c)
-  assert.equal(isNewOrChanged(item({ key: 'C', ranges: [{ ...c.ranges[0], inStock: ['4', '5'], arriving: [], oldMrp: [] }] }), was), true)
+  assert.equal(isNewOrChanged(item({ key: 'C', ranges: [{ ...c.ranges[0], inStock: ['4', '5'], arriving: [], oldMrp: [], stock: [] }] }), was), true)
   assert.equal(isNewOrChanged(c, was), false)
 })
 
@@ -69,9 +69,9 @@ test('the strip: name, colour, MRP, sizes; ARRIVING SOON when only on order; dis
   assert.deepEqual(texts(c), ['C', 'Black', 'MRP ₹299', 'Arriving: 4  5', 'ARRIVING SOON'])
   assert.ok(texts(b).includes('EXTRA 10% OFF'))
   // Two codes with different MRPs: each its own MRP line.
-  const two = item({ key: 'D', ranges: [{ code: 'K', segment: 'Kids', type: null, mrp: 399, inStock: ['11', '12'], arriving: [], oldMrp: [] }, { code: 'G', segment: 'Gents', type: null, mrp: 499, inStock: ['6'], arriving: ['7'], oldMrp: [] }] })
+  const two = item({ key: 'D', ranges: [{ code: 'K', segment: 'Kids', type: null, mrp: 399, inStock: ['11', '12'], arriving: [], oldMrp: [], stock: [] }, { code: 'G', segment: 'Gents', type: null, mrp: 499, inStock: ['6'], arriving: ['7'], oldMrp: [], stock: [] }] })
   assert.deepEqual(texts(two), ['D', 'Black', 'MRP ₹399', 'Sizes: 11  12', 'MRP ₹499', 'Sizes: 6', 'Arriving: 7'])
-  const old = item({ key: 'E', ranges: [{ code: 'C', segment: 'Gents', type: null, mrp: 549, inStock: ['6', '7', '8'], arriving: [], oldMrp: [{ mrp: 499, sizes: ['6', '7'] }] }] })
+  const old = item({ key: 'E', ranges: [{ code: 'C', segment: 'Gents', type: null, mrp: 549, inStock: ['6', '7', '8'], arriving: [], oldMrp: [{ mrp: 499, sizes: ['6', '7'] }], stock: [] }] })
   assert.deepEqual(texts(old), ['E', 'Black', 'MRP ₹549', 'Sizes: 6  7  8', 'Old MRP ₹499: 6  7'])
   const L = cardLayout(a)
   assert.equal(L.width, 1080)

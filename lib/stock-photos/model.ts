@@ -22,6 +22,11 @@ export interface StockPhotoRange {
   arriving: string[]
   /** Stock whose box / carton label shows an MRP below the latest one: per old MRP, its sizes. */
   oldMrp: Array<{ mrp: number; sizes: string[] }>
+  /**
+   * Pairs in stock per size (sizes with stock, in size order), split by the MRP printed on their
+   * box / carton labels, highest first. pairs − the sum of byMrp = pairs with no label MRP (hand counts).
+   */
+  stock: Array<{ size: string; pairs: number; byMrp: Array<{ mrp: number; pairs: number }> }>
 }
 
 export interface StockPhotoItem {

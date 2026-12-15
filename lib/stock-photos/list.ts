@@ -30,14 +30,16 @@ type Row = {
   sizes: string[] | null
   mrp: string | null
   /** Pairs in stock per size and label MRP. */
-  lots: Array<{ m: string | number; s: string; o: number }> | null
+  lots: Array<{ m: string | number; s: string; o: number; n: number }> | null
+  /** Pairs in stock per size (sizes with stock only). */
+  pairs: Array<{ s: string; n: number }> | null
 }
 
 export async function buildStockPhotoList(db: DbOrTx, today = todayInIndia()): Promise<StockPhotoItem[]> {
   const [rows, discounts] = await Promise.all([
     db.execute<Row>(sql`
       WITH ${MRP_STOCK}, bal AS (
-        SELECT s."articleId", s."sizeLabel" AS size, s."sortOrder" AS ord
+        SELECT s."articleId", s."sizeLabel" AS size, s."sortOrder" AS ord, sum(b.quantity)::int AS q
         FROM stock_balances b JOIN article_sizes s ON s.id = b."skuId"
         GROUP BY s.id HAVING sum(b.quantity) > 0),
       open AS (
@@ -56,10 +58,11 @@ export async function buildStockPhotoList(db: DbOrTx, today = todayInIndia()): P
              nullif(btrim(coalesce(a."productType", '')), '') AS type,
              ph.url AS photo, ph.width, ph.height,
              (SELECT json_agg(bal.size ORDER BY bal.ord) FROM bal WHERE bal."articleId" = a.id) AS "inStock",
+             (SELECT json_agg(json_build_object('s', bal.size, 'n', bal.q) ORDER BY bal.ord) FROM bal WHERE bal."articleId" = a.id) AS pairs,
              pick.ordered,
              (SELECT json_agg(s."sizeLabel" ORDER BY s."sortOrder") FROM article_sizes s WHERE s."articleId" = a.id) AS sizes,
              ${LATEST_MRP} AS mrp,
-             (SELECT json_agg(json_build_object('m', ms.mrp, 's', s."sizeLabel", 'o', s."sortOrder"))
+             (SELECT json_agg(json_build_object('m', ms.mrp, 's', s."sizeLabel", 'o', s."sortOrder", 'n', ms.n))
                 FROM mrp_stock ms JOIN article_sizes s ON s.id = ms."skuId" WHERE s."articleId" = a.id) AS lots
       FROM pick JOIN articles a ON a.id = pick.id
       LEFT JOIN catalog_articles c ON c.id = a."catalogArticleId"
@@ -118,7 +121,19 @@ function toRange(r: Row): StockPhotoRange | null {
   const order = sizeSortOrders(all)
   const arriving = [...coming].sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999))
   const mrp = r.mrp == null ? null : Number(r.mrp)
-  return { code: r.code, segment: r.segment, type: r.type, mrp, inStock, arriving, oldMrp: oldMrpOf(r.lots ?? [], mrp, have) }
+  return { code: r.code, segment: r.segment, type: r.type, mrp, inStock, arriving, oldMrp: oldMrpOf(r.lots ?? [], mrp, have), stock: stockOf(r) }
+}
+
+/** Pairs per size in stock, split by the MRP on their labels (highest first); the rest have no label MRP. */
+function stockOf(r: Row): StockPhotoRange['stock'] {
+  return (r.pairs ?? []).map((p) => {
+    const by = new Map<number, number>()
+    for (const l of r.lots ?? []) {
+      const m = Number(l.m)
+      if (l.s === p.s && m > 0 && Number(l.n) > 0) by.set(m, (by.get(m) ?? 0) + Number(l.n))
+    }
+    return { size: p.s, pairs: Number(p.n), byMrp: [...by].sort((a, b) => b[0] - a[0]).map(([mrp, pairs]) => ({ mrp, pairs })) }
+  })
 }
 
 /** Sizes in stock at a label MRP below the latest one (half a rupee of slack), lowest MRP first. */
