@@ -130,6 +130,21 @@ Each stage: Git checkpoint on `development` → change → `npm run typecheck`, 
 targeted browser check → docs updated → owner review. No push, merge, deploy or LIVE migration without explicit
 approval.
 
+### Stage 1 progress (15 Dec 2026) — on `development`, NOT live, nothing pushed
+
+Checkpoint before the stage: `99f7a3e`.
+
+| Item | Commit | What changed | Verified |
+|---|---|---|---|
+| PERF-01 | `71bde27` | Salesman list refreshes only its orders (`getSalesmanOrders`) when shown, on return to the screen and every 60 s while visible; stops after 10 min without a tap. Admin hub keeps its one-tab loader on the same timing. | Browser on TEST: New order view 0 refreshes in 70 s (was 2 × 248 KB + catalogue); list view 1 × 0.4 KB per minute; admin hub 1/min, no console errors. 5 unit tests. |
+| OPS-01 | `a1206a4` | `docs/runbooks/production-release.md` rewritten for LIVE = ep-fancy-feather / TEST = ep-royal-tooth; the 18 Nov runbook kept as `2026-11-18-first-release.md` with a "do not follow" banner. | Every command checked against the scripts' real options. |
+| OPS-03 | `b903bea` | `migrate.ts status --fail-if-pending` (exit 2) and `npm run db:check-live`; required step 4 of the runbook. | Run on TEST: "All migrations applied.", exit 0. |
+| BIZ-01 | `23f50a2` | Biller screen sends the status it saw; a repeated request returns the existing bill; a different bill on an order someone else just billed is refused. No migration. | 3 unit + 5 DB tests; existing billing DB suites 27/27. |
+| OPS-02 | `f094597` | `backup.ts --gzip --keep-days`, restore reads `.gz`, `scripts/db/daily-backup.cmd` for Task Scheduler (Google Drive folder, 30 days, OK/FAILED marker files). | TEST: 17 MB → 1.6 MB; restore of the gzip copy into a scratch schema 63/63 tables, consistency checks pass; success and failure markers. **Not yet scheduled** — needs the owner's answers below. |
+
+Still to do for OPS-02 (owner): which computer runs it, the Google Drive folder, the time, and whether to create a
+read-only database login for backups on LIVE (see §5).
+
 ## 4. Per-change cost statement for Stage 1 (as required by AGENTS.md)
 
 **PERF-01: salesman list refresh**

@@ -1,6 +1,6 @@
 # Shayona — Project Context
 
-Last verified against the code: **15 Dec 2026** (branch `development`, HEAD 4f5ff10).
+Last verified against the code: **15 Dec 2026** (branch `development`, audit at 4f5ff10; Stage 1 changes up to f094597).
 Audit companions: [TECHNICAL_ROADMAP.md](TECHNICAL_ROADMAP.md) (issues + plan), [TESTING_STATUS.md](TESTING_STATUS.md) (what was tested).
 Detailed per-feature notes live in [docs/architecture/](docs/architecture/); this file is the map.
 
@@ -99,7 +99,7 @@ Each module: purpose · main screens · key tables · server entry points · mai
   constraints tie them together; a trigger forbids edits). Three bill counters: Shayona GST (no prefix), Sai without
   GST (`E…`), walk-in (`W…`); numbers taken inside the billing transaction under a row lock (no gaps, no duplicates).
 - **Risks:** largest components (salesman-dashboard 3,167 lines, biller-dashboard 2,826, billing-scanner-page 1,951);
-  full catalogue embedded in every Orders page render and re-fetched every 30 s on the salesman screen (see roadmap).
+  full catalogue embedded in every Orders page render (PERF-02, see roadmap); the 30-second full-page refresh on the salesman screen was replaced by a list-only refresh (Stage 1, PERF-01).
 
 ### 5.2 Payments (`/payments`)
 - **Purpose:** party ledger (accounts receivable).
@@ -181,6 +181,6 @@ Each module: purpose · main screens · key tables · server entry points · mai
 
 `development` branch → reviewed → merged to `main` → Vercel builds production (~1 min). Migrations run by hand with
 `npm run db:migrate -- --env-file .env.neon --confirm ep-fancy-feather-biuadaj5` after a backup
-(`npm run db:backup`). Backups are JSONL per table under `backups/<endpoint>/<timestamp>/` on this laptop (git-ignored).
+(`npm run db:backup`). Backups are JSONL per table under `backups/<endpoint>/<timestamp>/` on this laptop (git-ignored); since 15 Dec 2026 `scripts/db/daily-backup.cmd` makes a compressed daily copy into a Google Drive folder (30 days kept) once it is scheduled. The release steps are in [docs/runbooks/production-release.md](docs/runbooks/production-release.md), including `--fail-if-pending` (no release while LIVE lacks a migration).
 Rollback = redeploy the previous Vercel build; database rollback = `.down.sql` files or restore from backup / Neon
 history.

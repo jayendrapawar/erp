@@ -157,4 +157,8 @@ Additional runtime checks:
 
 ## 8. Regression results
 
-None yet — no changes have been made. Each stage in TECHNICAL_ROADMAP.md §3 adds a row here.
+| Date | Stage | Code tested | Typecheck | Unit | DB integration (TEST) | Browser / manual |
+|---|---|---|---|---|---|---|
+| 15 Dec 2026 | Stage 1 (PERF-01, OPS-01, OPS-03, BIZ-01, OPS-02) | development f094597 | **PASS** | **PASS** 319/319 (+8 new) | **PASS** 218/218 in 44 suites (+5 new), 32 min | Salesman list refresh measured (see roadmap Stage 1 table); admin hub no console errors; release check, gzip backup, restore into scratch schema (63/63 tables), backup .cmd OK + FAILED markers |
+
+Not covered by the Stage 1 regression: LIVE (not touched), a real phone, the scheduled task itself (not installed yet).
