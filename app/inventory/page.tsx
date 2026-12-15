@@ -31,6 +31,7 @@ export default async function Inventory() {
       staff={staff.map((s) => ({ id: s.id, name: s.name ?? s.id }))}
       canAdjust={hasPermission(u.roles, 'inventory.adjust')}
       canStocktake={hasPermission(u.roles, 'scan.record')}
+      canStockPhotos={hasPermission(u.roles, 'stockphotos.share')}
     />
   )
 }
