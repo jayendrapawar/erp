@@ -142,6 +142,16 @@ export async function setOrderBillAs(orderId: number, billAs: BillAs): Promise<{
 }
 
 /** Admin and accountant see every salesman's orders; anyone else only their own (owner, 22 Nov 2026). */
+/**
+ * A salesman opens only his own orders (owner, 22 Nov 2026; audit SEC-01, 15 Dec 2026) — unless he also has a
+ * role that works on every order. The condition goes into the same query: no extra query.
+ */
+function ownOrdersOnly(u: { roles: Role[] }): boolean {
+  return u.roles.includes('salesman') && !u.roles.some((r) => r === 'admin' || r === 'accountant' || r === 'biller' || r === 'dispatcher' || r === 'picker')
+}
+const orderVisibleTo = (u: { id: string; roles: Role[] }, id: number) =>
+  ownOrdersOnly(u) ? and(eq(orders.id, id), eq(orders.salesmanId, u.id)) : eq(orders.id, id)
+
 function orderScope(u: { id: string; roles: Role[] }): OrderScope {
   return u.roles.includes('admin') || u.roles.includes('accountant') ? { all: true } : { salesmanId: u.id }
 }
@@ -179,7 +189,7 @@ export async function getSalesmanOrderWithItems(orderId: number, opts: { matches
       billedOn: sql<{ orderNumber: string; billNo: string | null; status: string } | null>`(
         SELECT json_build_object('orderNumber', b."orderNumber", 'billNo', b."billNo", 'status', b.status)
         FROM orders b WHERE b.id = ${orders.billedOnOrderId})`,
-    }).from(orders).where(eq(orders.id, id)).limit(1),
+    }).from(orders).where(orderVisibleTo(u, id)).limit(1),
     db.select().from(orderItems).where(eq(orderItems.orderId, id)),
     opts?.matches === true && u.roles.includes('admin') ? directBillsForOrder(db, id) : Promise.resolve([] as DirectBillCandidate[]),
   ])
@@ -327,8 +337,8 @@ export async function getBillLines(orderId: number) {
 }
 
 export async function getOrderWithItems(orderId: number) {
-  await requireRole('picker', 'dispatcher', 'admin', 'salesman', 'accountant', 'biller')
-  const [order] = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1)
+  const u = await requireRole('picker', 'dispatcher', 'admin', 'salesman', 'accountant', 'biller')
+  const [order] = await db.select().from(orders).where(orderVisibleTo(u, Math.floor(Number(orderId)))).limit(1)
   if (!order) throw new Error('Order not found')
   const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId))
   return { order, items }
