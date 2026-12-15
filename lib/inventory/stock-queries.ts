@@ -28,6 +28,8 @@ export interface StockVariant {
   unvaluedPairs: number
   sizes: StockSize[]
   lastMovementAt: string | null
+  /** Main photo of the article colour (first by sortOrder), or null. */
+  photo: string | null
   /** Pairs made in the Made from / up to months (only when that filter is on). */
   made?: number
 }
@@ -89,7 +91,7 @@ const squash = (v: unknown) => String(v ?? '').toLowerCase().replace(/[\s\-_/.]+
 const SQUASH_RE = '[[:space:]_/.-]+'
 const likeEscape = (v: string) => v.replace(/[%_\\]/g, (m) => `\\${m}`)
 
-/** One page of variants with their sizes, pairs and value. One query (the Made filter adds CTEs to it, not a query). */
+/** One page of variants with their sizes, pairs, value and main photo. One query (the Made filter adds CTEs to it, not a query). */
 export async function listStock(db: DbOrTx, f: StockFilters): Promise<{ rows: StockVariant[]; total: number; madeTotal?: number }> {
   const mr = madeRange(f.madeFrom, f.madeTo)
   const madeOn = Boolean(mr.from || mr.to)
@@ -146,7 +148,9 @@ export async function listStock(db: DbOrTx, f: StockFilters): Promise<{ rows: St
       (SELECT json_agg(json_build_object('skuId', sz."skuId", 'size', sz."sizeLabel", 'pairs', sz.q, 'made', sz.made) ORDER BY sz."sortOrder", sz."sizeLabel")
          FROM sz WHERE sz."articleId" = v.id) AS sizes,
       (SELECT coalesce(sum(sz.q * mrp.mrp), 0) FROM sz JOIN mrp ON mrp."skuId" = sz."skuId" WHERE sz."articleId" = v.id AND sz.q > 0) AS value,
-      (SELECT coalesce(sum(sz.q), 0) FROM sz LEFT JOIN mrp ON mrp."skuId" = sz."skuId" WHERE sz."articleId" = v.id AND sz.q > 0 AND mrp.mrp IS NULL)::int AS unvalued
+      (SELECT coalesce(sum(sz.q), 0) FROM sz LEFT JOIN mrp ON mrp."skuId" = sz."skuId" WHERE sz."articleId" = v.id AND sz.q > 0 AND mrp.mrp IS NULL)::int AS unvalued,
+      -- Main photo (same pick as Stock photos). Shared photos are stored as url#CODE (url is unique).
+      (SELECT split_part(p.url, '#', 1) FROM article_photos p WHERE p."articleId" = v.id ORDER BY p."sortOrder", p.id LIMIT 1) AS photo
     FROM v ORDER BY ${madeOn ? sql`v.made DESC, ` : sql``}v.hit, v."artName", v."artCode", v.color, v.id`)
   const rows = r.rows.map(toVariant)
   return madeOn ? { rows, total: Number(r.rows[0]?.total ?? 0), madeTotal: Number(r.rows[0]?.madeTotal ?? 0) } : { rows, total: Number(r.rows[0]?.total ?? 0) }
@@ -166,6 +170,7 @@ function toVariant(x: Record<string, unknown>): StockVariant {
     unvaluedPairs: Number(x.unvalued ?? 0),
     sizes: ((x.sizes as StockSize[] | null) ?? []).map((s) => ({ skuId: Number(s.skuId), size: String(s.size), pairs: Number(s.pairs), ...(s.made != null ? { made: Number(s.made) } : {}) })),
     lastMovementAt: x.at ? new Date(x.at as string).toISOString() : null,
+    photo: x.photo ? String(x.photo) : null,
     ...(x.made != null ? { made: Number(x.made) } : {}),
   }
 }

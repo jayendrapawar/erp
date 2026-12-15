@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, useTransition } from 'react'
 import { PageHeader } from '@/app/orders/_components/shared'
 import { PageNav } from '@/components/page-nav'
 import Link from 'next/link'
-import { ScanBarcode } from 'lucide-react'
+import { ImageOff, LayoutGrid, List, ScanBarcode } from 'lucide-react'
 import { useHashTab } from '@/lib/use-hash-tab'
 import { useUrlFilters } from '@/lib/use-url-filters'
 import { useListKeys } from '@/lib/shortcuts/list'
@@ -192,13 +192,13 @@ function Tile({ label, value, hint }: { label: string; value: string; hint?: str
   )
 }
 
-function SizeChips({ sizes }: { sizes: StockVariant['sizes'] }) {
+function SizeChips({ sizes, compact }: { sizes: StockVariant['sizes']; compact?: boolean }) {
   // Stacked boxes like the article dialog (owner, 8 Dec 2026: the inline "6 2" chips were hard to
   // read): size on top, pairs big and bold below. Sizes with no pairs are faded and dashed.
-  const box = 'inline-flex min-w-[2.75rem] flex-col items-center rounded-lg border px-2 py-1 leading-tight tabular-nums'
+  const box = `inline-flex flex-col items-center rounded-lg border leading-tight tabular-nums ${compact ? 'min-w-[2.25rem] px-1.5 py-0.5' : 'min-w-[2.75rem] px-2 py-1'}`
   const madeOn = sizes.some((s) => s.made != null)
   return (
-    <div className="flex flex-wrap gap-1.5">
+    <div className={`flex flex-wrap ${compact ? 'gap-1' : 'gap-1.5'}`}>
       {sizes.map((s) => {
         // Made filter on: pairs made in the months (big) and the size's pairs in stock below.
         const n = madeOn ? (s.made ?? 0) : s.pairs
@@ -209,7 +209,7 @@ function SizeChips({ sizes }: { sizes: StockVariant['sizes'] }) {
         return (
           <span key={s.skuId} className={`${box} ${tone}`}>
             <span className="text-xs font-medium opacity-80">{s.size}</span>
-            <span className="text-base font-bold">{n}</span>
+            <span className={`${compact ? 'text-sm' : 'text-base'} font-bold`}>{n}</span>
             {madeOn && <span className="text-[10px] opacity-75">{`of ${s.pairs}`}</span>}
           </span>
         )
@@ -219,6 +219,58 @@ function SizeChips({ sizes }: { sizes: StockVariant['sizes'] }) {
 }
 
 // ── Stock ──────────────────────────────────────────────────────────────
+
+/** Article photo on white (catalogue photos have white backgrounds), or a quiet "No photo" box. */
+function ArticlePhoto({ src, className }: { src: string | null; className: string }) {
+  if (!src) {
+    return (
+      <div className={`${className} flex flex-col items-center justify-center gap-1 bg-muted/50 text-muted-foreground`}>
+        <ImageOff className="h-6 w-6 opacity-50" aria-hidden />
+        <span className="text-[11px]">No photo</span>
+      </div>
+    )
+  }
+  // eslint-disable-next-line @next/next/no-img-element -- photos already small (Blob, ≤1000 px), no image optimiser
+  return <img src={src} alt="" loading="lazy" decoding="async" className={`${className} bg-white object-contain`} />
+}
+
+type StockView = 'cards' | 'list'
+const VIEW_KEY = 'inventory.stock.view'
+
+/** One article colour as a card (owner, 15 Dec 2026: "like the Stock photos cards"): photo, name, sizes, pairs. */
+function StockCard({ v, onOpen }: { v: StockVariant; onOpen: (id: number) => void }) {
+  return (
+    <button type="button" data-list-row onClick={() => onOpen(v.articleId)}
+      className="flex flex-col overflow-hidden rounded-xl border border-border bg-card text-left transition hover:ring-2 hover:ring-primary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <ArticlePhoto src={v.photo} className="aspect-square w-full" />
+      <div className="flex flex-1 flex-col gap-1.5 p-2">
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-semibold text-foreground">{v.artName}</p>
+            <p className="truncate text-xs text-muted-foreground">{v.color}</p>
+            <p className="truncate font-mono text-[10px] text-muted-foreground">
+              {v.artCode} {v.colorCode}{v.division ? <span className="font-sans"> · {v.division}</span> : null}
+              {!v.active && <span className="font-sans"> · retired</span>}
+            </p>
+          </div>
+          {v.made != null ? (
+            <div className="shrink-0 text-right leading-tight">
+              <p className="text-base font-bold tabular-nums text-sky-700 dark:text-sky-300">{num.format(v.made)}</p>
+              <p className="text-[10px] text-muted-foreground">{`made · of ${num.format(v.pairs)}`}</p>
+            </div>
+          ) : (
+            <div className="shrink-0 text-right leading-tight">
+              <p className={`text-base font-bold tabular-nums ${v.pairs < 0 ? 'text-red-600 dark:text-red-400' : 'text-foreground'}`}>{num.format(v.pairs)}</p>
+              <p className="text-[10px] text-muted-foreground">pairs</p>
+            </div>
+          )}
+        </div>
+        <SizeChips sizes={v.sizes} compact />
+        {v.made == null && v.value > 0 && <p className="mt-auto text-[11px] text-muted-foreground tabular-nums">{inr.format(v.value)} at MRP</p>}
+      </div>
+    </button>
+  )
+}
 
 function StockTab({ initial, onOpen, patch }: { initial: { rows: StockVariant[]; total: number }; onOpen: (id: number) => void; patch: StockVariant | null }) {
   const [rows, setRows] = useState(initial.rows)
@@ -233,6 +285,10 @@ function StockTab({ initial, onOpen, patch }: { initial: { rows: StockVariant[];
   const madeOn = Boolean(madeFrom || madeTo)
   const [error, setError] = useState('')
   const [busy, start] = useTransition()
+  // Cards with photos by default; List is the older compact rows. Remembered on this device.
+  const [view, setView] = useState<StockView>('cards')
+  useEffect(() => { if (localStorage.getItem(VIEW_KEY) === 'list') setView('list') }, [])
+  const chooseView = (v: StockView) => { setView(v); try { localStorage.setItem(VIEW_KEY, v) } catch { /* private mode */ } }
   // Opened from Ctrl+K "# " search (/inventory?f.code=…#stock): show the article even with no stock.
   useUrlFilters(['code', 'name'], (v) => { setFilters((f) => ({ ...f, ...v })); setShowEmpty(true) })
   const listRef = useRef<HTMLDivElement>(null)
@@ -296,6 +352,14 @@ function StockTab({ initial, onOpen, patch }: { initial: { rows: StockVariant[];
           <input type="month" value={madeTo} min={madeFrom || undefined} onChange={(e) => setMadeTo(e.target.value)} className={`${inputCls} text-xs py-1 px-2`} />
         </label>
         {madeOn && <button type="button" onClick={() => { setMadeFrom(''); setMadeTo('') }} className="rounded-lg border border-border px-2 py-1 text-xs font-medium hover:bg-muted">Clear months</button>}
+        <div className="ml-auto flex overflow-hidden rounded-lg border border-border text-xs font-medium" role="radiogroup" aria-label="Show as">
+          {([['cards', 'Cards', LayoutGrid], ['list', 'List', List]] as const).map(([k, label, Icon]) => (
+            <button key={k} type="button" role="radio" aria-checked={view === k} onClick={() => chooseView(k)}
+              className={`flex items-center gap-1 px-2.5 py-1.5 ${view === k ? 'bg-foreground text-background' : 'hover:bg-muted'}`}>
+              <Icon className="h-3.5 w-3.5" aria-hidden />{label}
+            </button>
+          ))}
+        </div>
       </div>
       {madeOn && (
         <p className="text-[11px] text-muted-foreground mb-2">Made month from the box label, or the carton label date for sealed cartons. Hand-counted pairs have no month and are left out. Chips: made then / in stock.</p>
@@ -310,9 +374,15 @@ function StockTab({ initial, onOpen, patch }: { initial: { rows: StockVariant[];
         </p>
       )}
 
-      <div className={`rounded-xl border border-border divide-y divide-border overflow-hidden ${rows.length ? '' : 'hidden'} ${busy ? 'opacity-70' : ''}`}>
-        {rows.map((v) => (
+      {view === 'cards' && (
+        <div className={`grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 ${rows.length ? '' : 'hidden'} ${busy ? 'opacity-70' : ''}`}>
+          {rows.map((v) => <StockCard key={v.articleId} v={v} onOpen={onOpen} />)}
+        </div>
+      )}
+      <div className={`rounded-xl border border-border divide-y divide-border overflow-hidden ${rows.length && view === 'list' ? '' : 'hidden'} ${busy ? 'opacity-70' : ''}`}>
+        {view === 'list' && rows.map((v) => (
           <button key={v.articleId} data-list-row onClick={() => onOpen(v.articleId)} className="w-full text-left px-3 sm:px-4 py-3 hover:bg-muted/40 transition-colors flex gap-3">
+            <ArticlePhoto src={v.photo} className="h-14 w-14 shrink-0 rounded-lg border border-border" />
             <div className="flex-1 min-w-0">
               <p className="text-sm font-medium text-foreground truncate">
                 {v.artName} <span className="font-normal text-muted-foreground">· {v.color}</span>
@@ -524,6 +594,10 @@ function VariantDialog({ articleId, canAdjust, onClose, onChanged }: { articleId
 
         {v && (
           <div className="overflow-y-auto p-5 space-y-5">
+            {v.photo && (
+              // eslint-disable-next-line @next/next/no-img-element -- photos already small (Blob), no image optimiser
+              <img src={v.photo} alt={`${v.artName} ${v.color}`} className="mx-auto max-h-64 w-full rounded-xl border border-border bg-white object-contain" />
+            )}
             <div className="flex items-baseline gap-4">
               <p><span className="text-2xl font-bold tabular-nums">{num.format(v.pairs)}</span> <span className="text-sm text-muted-foreground">pairs</span></p>
               {v.value > 0 && <p className="text-sm text-muted-foreground tabular-nums">{inr.format(v.value)} at MRP</p>}
