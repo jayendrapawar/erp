@@ -955,7 +955,7 @@ export function BillerDashboard({ orders: initialOrders, currentBillerId = '', e
       // On failure (e.g. a box is already on another bill) the scanner stays open with its scans.
       let billed: Awaited<ReturnType<typeof billOrder>>
       try {
-        const common = { ...(packedForSave ? { packed: packedForSave } : {}), ...(pickerChoice ? { pickerId: pickerChoice } : {}), bundles: cleanBundles(billBundles), cartons: cleanCartons(billCartons) }
+        const common = { ...(packedForSave ? { packed: packedForSave } : {}), ...(pickerChoice ? { pickerId: pickerChoice } : {}), bundles: cleanBundles(billBundles), cartons: cleanCartons(billCartons), seenStatus: scanOrder.status }
         if (billWalk) {
           if (!walkDiscOk) { setActiveId(null); showMsg('err', 'Bill discount must be 0 to 100 %.'); return }
           billed = await billOrder(orderId, qrsCopy, builtLines, discPct, { ...common, walkIn: { name: scanOrder.shopkeeperName, paidMode: walkPaid, discountPct: walkDiscNum } })

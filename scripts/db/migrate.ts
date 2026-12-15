@@ -1,6 +1,6 @@
 // Migration runner for db/migrations/*.sql.
 //
-//   npx tsx scripts/db/migrate.ts status --env-file .env.local
+//   npx tsx scripts/db/migrate.ts status --env-file .env.local [--fail-if-pending]
 //   npx tsx scripts/db/migrate.ts up     --env-file .env.local --confirm <endpoint> [--to 0002]
 //   npx tsx scripts/db/migrate.ts up     --env-file .env.local --schema rehearsal_x --confirm <endpoint>
 //
@@ -60,6 +60,7 @@ async function main() {
     }
 
     if (cmd === 'status') {
+      let pending = 0
       for (const m of migrations) {
         const a = applied.get(m.version)
         let state = a ? `${a.method}${a.checksum === m.checksum ? '' : ' — CHECKSUM CHANGED'}` : 'pending'
@@ -67,8 +68,13 @@ async function main() {
           const row = (await c.query(m.detect)).rows[0]
           state = row && Object.values(row)[0] ? 'present (would be adopted)' : 'pending'
         }
+        if (state === 'pending' || state.includes('CHECKSUM')) pending++
         log(`  ${m.version} ${m.name.padEnd(36)} ${state}`)
       }
+      log(pending ? `  ${pending} migration(s) NOT applied here.` : '  All migrations applied.')
+      // Release check (audit OPS-03, 15 Dec 2026): a release must not go out while the database lacks
+      // a migration its code expects. Run in the release worktree, where only released files exist.
+      if (pending && process.argv.includes('--fail-if-pending')) process.exitCode = 2
       return
     }
 

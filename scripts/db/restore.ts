@@ -12,6 +12,7 @@
 // Ledger tables are append-only by design; restoring them requires --allow-ledger.
 
 import fs from 'node:fs'
+import zlib from 'node:zlib'
 import path from 'node:path'
 import { arg, connect, flag, log, requireWriteConfirmation, resolveTarget } from './_connect'
 
@@ -70,8 +71,9 @@ async function main() {
     }
     for (const n of [...tables].reverse()) await c.query(`DELETE FROM "${n}"`)
     for (const n of tables) {
+      // Plain (.jsonl) or compressed daily copy (.jsonl.gz, backup.ts --gzip).
       const file = path.join(from, `${n}.jsonl`)
-      const text = fs.readFileSync(file, 'utf8').trim()
+      const text = (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : zlib.gunzipSync(fs.readFileSync(`${file}.gz`)).toString('utf8')).trim()
       const rows = text ? text.split('\n').map((l) => JSON.parse(l)) : []
       const liveCols = new Set((await c.query<{ column_name: string }>(
         `select column_name from information_schema.columns where table_schema=$1 and table_name=$2`, [schema, n],

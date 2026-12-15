@@ -1,88 +1,113 @@
-# Production release: inventory foundation, Sparx article master, carton assortments
+# Production release (routine)
 
-**Do not start without the owner's written approval to release.** Migration 0002 renames
-tables the currently deployed code uses (`vendors` → `retailers`, `scans` → `legacy_scans`),
-so the database steps and the code deployment happen together in one maintenance window.
+Updated 15 Dec 2026 (audit OPS-01). The first release of 18 Nov 2026 is kept for history in
+[2026-11-18-first-release.md](2026-11-18-first-release.md) — do not follow it, its database names are old.
 
-| | |
-|---|---|
-| Production database | Neon endpoint `ep-royal-tooth-b3ub6jie` (`.env`). Owner confirmed 18 Nov 2026 that the Vercel production `DATABASE_URL` points at it. |
-| Development database | `ep-damp-scene-b3i40jjo` (`.env.local`) |
-| Code | `development` branch at the commit the owner approves |
-| Article master | `sparx_article_list_filled (2).xlsx`, sheet `Articles`, SHA-256 `aebae679ab501f3a…` (full hash in the import report) |
-| Assortments | `docs/catalog/eva/flite-eva-assortments.xlsx` (32 Flite EVA assortments, converted from `eva assortment.xlsx`, row 44 ignored) |
-| Rehearsed | 18 Nov 2026, on a copy of production (backup `2026-11-18T11-20-02-732Z`) restored into a scratch schema of the development database. All checks passed; the resulting schema equals development exactly (`docs/release/schema-diff-rehearsal-vs-dev.md`). |
+**Nothing in this runbook starts without the owner's explicit approval** ("release to live", "push to main").
+Approval for one release does not cover the next.
 
-## Owner decision (18 Nov 2026): start the article master from the Sparx list only
+## Databases — check before every command
 
-The 2,759 old production article rows were entered by hand, contain wrong codes (e.g. SM-375
-sizes 11–12 under SX0375G instead of SX0375S) and 83 duplicate groups. Nothing references them
-(0 scans, 0 orders, 0 stock). They are **cleared** and the approved Sparx list is loaded fresh.
-Other brands and articles not in the list come in through scanning (Missing Articles →
-admin confirms name, colour and sizes). The old rows stay in the step-1 backup and in Neon's
-point-in-time history.
-
-This replaces the earlier duplicate-review plan; its scripts were removed. Migration 0004
-(`article_duplicate_archive`) stays because development already recorded it; on production it
-creates an empty table.
-
-## Production on 18 Nov 2026 (read-only inspection)
-
-- Schema = `db/migrations/0000_baseline.sql` exactly. No migration tracking table.
-- 2,759 articles, 15,398 sizes, 2,759 colours; 0 scans, 0 orders, 0 order lines, 0 vendors;
-  4 users; 2 flags.
-
-## Final sequence (each command prints the endpoint it touches; writes need `--confirm`)
-
-Rehearsal timings in brackets. Database work ≈ 1 minute; plan a **20-minute window**
-including deployment and smoke tests. `W` = path of the Sparx workbook.
-
-| # | Step | Command / action |
+| | LIVE | TEST |
 |---|---|---|
-| 0 | Approval & window | Owner approves the commit and the time. The app is not live yet (owner, 18 Nov 2026), so downtime affects no one. |
-| 1 | Backup [10 s] | `npm run db:backup -- --env-file .env` — keep the printed folder. Note the time for Neon point-in-time restore (second safety net). |
-| 2 | Start tracking [3 s] | `npm run db:migrate -- --env-file .env --to 0000 --confirm ep-royal-tooth-b3ub6jie` → 0000 is **adopted** (nothing changes, `schema_migrations` is created). |
-| 3 | Reset, dry run [6 s] | `npx tsx scripts/release/reset-article-master.ts --env-file .env` — must list `scans 0`, `article_sizes 15398`, `article_colors 2759`, `articles 2759` and no refusal. Stop if different (e.g. someone scanned or booked an order). |
-| 4 | Reset [5 s] | same command `--apply --confirm ep-royal-tooth-b3ub6jie --actor-name "<your name>"`. One transaction. Writes a record to `backups/ep-royal-tooth-b3ub6jie/reset-*.json`. |
-| 5 | Migrations [5 s] | `npm run db:migrate -- --env-file .env --confirm ep-royal-tooth-b3ub6jie` → 0001 … 0007, each in its own transaction. |
-| 6 | Article master, dry run [4 s] | `npm run catalog:import-sparx -- --file "$W" --env-file .env --trust-source --report-dir docs/release/prod-import` — expect **651 new, 0 matched, 0 retired, SKUs +3120, 0 review items**. Stop if different. |
-| 7 | Article master [7 s] | same command `--apply --confirm ep-royal-tooth-b3ub6jie --actor <admin email>`. Re-running must report NO CHANGES. |
-| 8 | Assortments [3 s] | `npx tsx scripts/catalog/import-assortments.ts --file docs/catalog/eva/flite-eva-assortments.xlsx --env-file .env --apply --confirm ep-royal-tooth-b3ub6jie` → 32 new. (Or upload it in Master → Assortments after deployment.) |
-| 9 | Verify [5 s] | `npm run db:verify -- --env-file .env --against <backup folder> --after-reset` — every line PASS (articles 651, sizes 3120, colours 651; users and orders unchanged). Then `npx tsx scripts/catalog/validate.ts --env-file .env --out docs/release/prod-validation.md`. |
-| 10 | Deploy | Deploy the approved `development` commit to Vercel production (owner approval). |
-| 11 | Smoke test | Admin account: Master → Articles shows 651 Sparx articles; search "SK-1016" → sizes 11 12 13 1 2 3 4 5; Master → Assortments shows 32 Flite EVA rows, Download Excel works; Orders → Biller → Direct Billing: scan the same Sparx box (shows in stock), leave the page, come back → draft is listed, Resume, Generate → Inventory shows −1 and a Billed movement; delete that bill → stock back; scan one Sparx box (stock +1), scan it again (duplicate warning), undo with a reason (stock −1); scan a Flite box → saved under Missing Articles; Orders → book screen lists SS-/SFG-/SM- articles; Dashboard opens. |
-| 12 | Roles | Assign roles to the two accounts that have none, if they are staff. |
-| 13 | Bill mail | Add `BILL_MAIL_IMAP_HOST`, `BILL_MAIL_USER`, `BILL_MAIL_PASSWORD`, `BILL_MAIL_FROM` in Vercel (Production) and redeploy — `docs/guides/bill-mail.md` Part 1. Reading mail stays **OFF**: the owner switches it on in Purchases → Bills (start date) after the warehouse stocktake. |
+| Neon | project green-brook-45938907, endpoint **`ep-fancy-feather-biuadaj5`** | endpoint **`ep-royal-tooth-b3ub6jie`** (old production) |
+| Env file | `.env.neon` | `.env.local` |
+| Used by | Vercel **Production** only | local `next dev`, tests, Vercel Preview + Development |
+
+Every database script prints the endpoint it touches; writes need `--confirm <endpoint>`. If the printed endpoint is
+not the one you meant, stop.
+
+## 1. Decide what goes live
+
+1. `git fetch` — other sessions may have released or committed minutes ago.
+2. List what development has that main does not: `git log --oneline origin/main..development` and
+   `git cherry origin/main development` (`+` = not on main yet).
+3. Ask the owner whether other sessions' unreleased commits go too. Uncommitted work in the shared working copy
+   never goes unless the owner says so.
+4. Note every new file in `db/migrations/` in that range — those are the migrations this release needs.
+
+## 2. Build and test in a separate worktree (never in the shared working copy)
+
+```bash
+git worktree add D:/Projects/shayona-release-<date> origin/main      # on D:, not a C: scratchpad
+cd D:/Projects/shayona-release-<date>
+git merge --no-ff development        # or cherry-pick the approved commits
+# node_modules: junction to the main folder (PowerShell: New-Item -ItemType Junction -Path node_modules -Target D:/Projects/shayona-inventory-managment/node_modules)
+npm run typecheck
+npm test
+TEST_DB_ENV_FILE=D:/Projects/shayona-inventory-managment/.env.local npm run test:db
+BETTER_AUTH_SECRET=placeholder DATABASE_URL=postgres://x npx next build --webpack   # placeholders only; never copy real env
+```
+
+All must pass. If main and development were joined by cherry-picks before, a plain merge can conflict — resolve by
+taking development's tree for the approved commits (see the owner's earlier releases in git history).
+
+## 3. Database first (only when the release has migrations)
+
+Migrations are written to be additive, so the running site keeps working when they are applied before the code.
+If a migration is NOT backward compatible (renames or drops something the live code uses), stop and plan a short
+maintenance window with the owner instead.
+
+```bash
+# a) TEST first
+npm run db:migrate -- --env-file .env.local --to <NNNN> --confirm ep-royal-tooth-b3ub6jie
+# b) LIVE: backup, then migrate up to exactly the released version
+npm run db:backup  -- --env-file .env.neon        # keep the printed folder
+npm run db:migrate -- --env-file .env.neon --to <NNNN> --confirm ep-fancy-feather-biuadaj5
+```
+
+Always pass `--to`: the shared working copy may hold other sessions' unfinished migrations.
+
+## 4. Release check — LIVE must have every migration of the released code (audit OPS-03)
+
+From the **release worktree** (only released migration files exist there):
+
+```bash
+npx tsx scripts/db/migrate.ts status --env-file D:/Projects/shayona-inventory-managment/.env.neon --fail-if-pending
+```
+
+It prints `All migrations applied.` and exits 0, or names what is missing and exits 2. **Exit 2 = do not push.**
+(In the main folder the same check is `npm run db:check-live`, but there it also counts unreleased migrations of
+other sessions.) Reason: on 15 Dec 2026 a release went out without migration 0041 on LIVE.
+
+## 5. Deploy
+
+```bash
+git push origin development
+git push origin HEAD:main          # from the release worktree
+```
+
+Vercel builds main → https://shayona-footwear.vercel.app, Ready in about 1–1.5 minutes (`npx vercel ls` from the
+linked folder shows the state).
+
+## 6. Smoke test on LIVE (read-only checks)
+
+- Sign in with Google; Home opens.
+- Orders: the salesman list and the biller queue load; open one order.
+- The screens the release changed load and behave as described in the commit messages.
+- Run the step-4 check once more.
+
+Do not create test orders, bills or payments on LIVE.
+
+## 7. Clean up
+
+```bash
+cmd /c rmdir D:\Projects\shayona-release-<date>\node_modules      # remove the junction FIRST
+git worktree remove --force D:/Projects/shayona-release-<date>
+```
+
+Windows Defender may lock `tools/whatsapp-sender/install-startup.ps1`; a leftover folder is harmless.
 
 ## Rollback
 
-All database steps before 10 leave the live site broken from step 5 (tables renamed), so keep
-the window closed until step 11 passes.
+- **Code:** in Vercel → Deployments, promote the previous Production deployment (instant), or `npx vercel rollback`.
+  Then revert the commits on main in git so the next release does not bring them back.
+- **Database:** most migrations have a `.down.sql` next to them — run it only after reading it and with the owner's
+  approval. Otherwise restore from the step-3 backup (`npm run db:restore -- --env-file .env.neon --from <folder>
+  --confirm ep-fancy-feather-biuadaj5`; ledger tables also need `--allow-ledger`, and `--tables a,b` limits it to
+  the tables the migration touched) or Neon's point-in-time restore. A restore loses everything written after
+  the backup: export new orders/bills/payments first.
 
-- **Step 3, 6 (dry runs)**: nothing written; stop and investigate.
-- **Step 4, 5, 7, 8 fail**: each runs in one transaction and rolls itself back. Then either fix
-  and continue, or go back to the start: **Neon point-in-time restore** to the time noted in
-  step 1 (simplest and complete), or `npm run db:restore -- --env-file .env --from <backup> --confirm ep-royal-tooth-b3ub6jie`
-  after dropping the tables the migrations created.
-- **Step 9 fails**: do not deploy. Restore as above.
-- **After step 10**: redeploy the previous Vercel deployment first, then restore the database as
-  above. Scans made after step 10 would be lost by a restore — export `scan_events` first if
-  the site was used.
+## Afterwards
 
-## Operational impact
-
-- App unavailable for the window (≈20 min) — acceptable: the app is not in use yet. No business data exists (0 scans/orders/stock).
-- All 2,759 old article rows are removed (kept in the backup). The article master then holds the
-  651 approved Sparx variants (267 article codes, 3,120 sizes).
-- Flite, PU, Bahamas and any Sparx article not in the list: their boxes are saved as Missing
-  Articles when scanned; an admin confirms them once and the waiting scans go into stock.
-- Booking (Orders) only offers the 651 Sparx variants until other articles are confirmed.
-
-## Assumptions and open risks
-
-- Neon free plan: compute suspends when idle; the first command may take a few seconds to wake.
-- Order lines still store article name / colour / size as text, not SKU ids. Two codes of one
-  design (e.g. SS0702B and SS0702C, both "SS-702") can share a colour name and size. Planned fix:
-  store `skuId` on order lines (orders module work).
-- Flite EVA assortments: 16 range-and-packing combinations of the price list have no assortment
-  yet (`docs/catalog/eva-analysis.md`); add them in Master → Assortments when known.
+Update TESTING_STATUS.md (regression row) and TECHNICAL_ROADMAP.md (what is now live), and the memory notes.
