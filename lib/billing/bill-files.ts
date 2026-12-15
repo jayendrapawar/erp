@@ -17,6 +17,8 @@ import { SETTING_BILL_TEMPLATE, normalizeBillTemplate, templateForBill, type Bil
 import { SETTING_MESSAGES, normalizeMessageSettings, type MessageSettings } from '@/lib/settings/messages'
 import { SALE_BILL_AMOUNT_COLUMNS, amountsFromLines, amountsFromRow, rupees, type BillAmounts, type SaleBillAmountRow } from '@/lib/billing/bill-amounts'
 import { indianMobile } from '@/lib/payments/whatsapp'
+import { mobileInText } from '@/lib/payments/mobile'
+import { billPdfName } from '@/lib/billing/bill-file-name'
 
 /** A problem the user can fix (shown as it is). */
 export class BillFileError extends Error {}
@@ -35,7 +37,7 @@ export interface BillForFile {
   phone: string | null
   address: string | null
   partyGstin: string | null
-  /** 10-digit mobile from the bill, then the retailer's phone / shop phone ('' = none). */
+  /** 10-digit mobile from the bill, then the retailer's phone / shop phone, then one written in the party name ('' = none). */
   mobile: string
   billedAt: string | null
   lines: MrpLine[]
@@ -83,7 +85,7 @@ export async function loadBillsForFile(db: DbOrTx, orderIds: number[]): Promise<
       id: b.id, no: b.billNo || b.orderNumber, party: b.shopkeeperName,
       partyKey: b.retailerId ? `r:${b.retailerId}` : `w:${b.shopkeeperName.trim().toLowerCase()}`,
       retailerId: b.retailerId, phone: b.shopkeeperPhone, address: b.shopkeeperAddress, partyGstin: b.partyGstin,
-      mobile: indianMobile(b.shopkeeperPhone ?? '', b.rPhone ?? '', b.rShopPhone ?? ''),
+      mobile: indianMobile(b.shopkeeperPhone ?? '', b.rPhone ?? '', b.rShopPhone ?? '') || mobileInText(b.shopkeeperName),
       billedAt: b.billedAt, lines, disc,
       amounts: b.amounts ? amountsFromRow(b.amounts) : amountsFromLines(lines, disc, 'intra_state'),
     }
@@ -118,11 +120,9 @@ export async function mergePdfs(files: Uint8Array[], title: string): Promise<Uin
   return out.save()
 }
 
-/** File name: Bill-S117.pdf, or Bills-S117-S120.pdf for several. */
-export function billFileName(bills: Pick<BillForFile, 'no'>[]): string {
-  const safe = (s: string) => s.replace(/[^A-Za-z0-9-]/g, '')
-  if (bills.length === 1) return `Bill-${safe(bills[0].no)}.pdf`
-  return `Bills-${safe(bills[0].no)}-${safe(bills[bills.length - 1].no)}.pdf`
+/** File name: the party name and bill no. (lib/billing/bill-file-name.ts), e.g. "Om Shoes - Bill S117.pdf". */
+export function billFileName(bills: Pick<BillForFile, 'no' | 'party'>[]): string {
+  return billPdfName(bills)
 }
 
 export const inr = (n: number) => `Rs. ${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`

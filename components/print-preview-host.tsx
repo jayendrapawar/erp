@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Printer, X } from 'lucide-react'
 import { DialogKeys } from './dialog-keys'
-import { closePrintPreview, currentPrintPreview, PRINT_PREVIEW_EVENT, type PrintPreviewState } from '@/lib/print-preview'
+import { closePrintPreview, currentPrintPreview, printFrame, PRINT_PREVIEW_EVENT, type PrintPreviewState } from '@/lib/print-preview'
 
 export function PrintPreviewHost() {
   const [p, setP] = useState<PrintPreviewState | null>(() => currentPrintPreview())
@@ -26,8 +26,7 @@ export function PrintPreviewHost() {
   function print() {
     const w = frame.current?.contentWindow
     if (!w || !ready) return
-    w.focus()
-    w.print()
+    printFrame(w)
   }
 
   return (

@@ -6,13 +6,16 @@
 //   Phone: Share → the phone's share sheet → WhatsApp → pick the party's chat → Send.
 //   PC:    the PDF is downloaded and the party's chat opens (WhatsApp Web / app) with the text; attach it there.
 //   Send from office WhatsApp (only when the office PC's sender is set up): the PC sends each bill by itself.
-// Another number (owner, 15 Dec 2026): for one party's bills the biller may type a different mobile
-// (wrong or missing number, or someone else asked for it). Used for this send only; the party's saved
-// number does not change. A phone cannot pick an unsaved number in its share sheet, so with another
-// number a phone also downloads the PDF and opens that number's chat, as a PC does.
+// The number (owner, 15 Dec 2026): for one party's bills the box is filled with the party's mobile (if
+// saved) and can be changed (wrong or missing number, or someone else asked for it). A changed number is
+// used for this send only; the party's saved number does not change.
+// Send (owner, 15 Dec 2026: "sending sends the bill PDF"): when the office PC's WhatsApp is set up, Send
+// queues the bill and that WhatsApp sends the PDF itself to the number in the box (1 server call). Without
+// it, a phone shares the PDF into WhatsApp (share sheet: the biller picks the chat), and a PC (or a
+// changed number) downloads the PDF and opens that number's chat to attach it.
 // Also: downloadBillPdf for the PDF buttons.
 
-import { useEffect, useState, useTransition } from 'react'
+import { useEffect, useState, useTransition, type FormEvent } from 'react'
 import { Download, MessageCircle, Send, Share2, X } from 'lucide-react'
 import { getBillFile, sendBillsByWhatsApp, type BillFile } from '@/app/actions/bill-share'
 import { indianMobile } from '@/lib/payments/mobile'
@@ -63,12 +66,8 @@ export function BillWhatsAppDialog({ orderIds, onClose }: { orderIds: number[]; 
   const [busy, start] = useTransition()
   const [phone] = useState(isPhone)
   const [linkPopup, setLinkPopup] = useState(false)
-  const [otherOpen, setOtherOpen] = useState(false)
-  const [otherTyped, setOtherTyped] = useState('')
-  // Only while the box is open: closing it goes back to the party's own number.
-  const other = otherOpen ? indianMobile(otherTyped) : ''
-  const otherBad = otherOpen && otherTyped.trim() !== '' && !other
-  const otherMissing = otherOpen && !other
+  // The number box: the party's saved mobile when the PDF is ready, then whatever the biller types.
+  const [typed, setTyped] = useState('')
 
   // Keyed by the ids, not the array: a parent's new [id] on each render must not make the PDF again.
   const key = orderIds.join(',')
@@ -80,6 +79,7 @@ export function BillWhatsAppDialog({ orderIds, onClose }: { orderIds: number[]; 
         if (!r.ok) { setMsg({ ok: false, text: r.error }); return }
         setF(r)
         setFile(pdfFile(r))
+        setTyped(r.mobile)
       })
       .catch(() => { if (live) setMsg({ ok: false, text: NET_ERROR }) })
     return () => { live = false }
@@ -87,36 +87,45 @@ export function BillWhatsAppDialog({ orderIds, onClose }: { orderIds: number[]; 
 
   const n = orderIds.length
   const oneParty = f?.parties === 1
-  const canShareFile = !other && Boolean(file && phone && typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] }))
+  const mobile = indianMobile(typed)
+  const bad = typed.trim() !== '' && !mobile
+  const changed = Boolean(f && mobile && mobile !== f.mobile)
+  const office = Boolean(f?.auto.on)
+  // One party needs a good number in the box; several parties each go to their own saved number.
+  const ready = Boolean(f && file && !busy && (oneParty ? mobile : office))
+  const canShareFile = Boolean(file && phone && typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] }))
 
-  async function share() {
+  /** The phone's share sheet with the PDF (the biller picks the chat in WhatsApp). */
+  async function shareSheet() {
     if (!f || !file) return
     setMsg(null)
-    if (canShareFile) {
-      try {
-        await navigator.share({ files: [file], text: f.text })
-        setMsg({ ok: true, text: 'Shared. Check it was sent in WhatsApp.' })
-      } catch (e) {
-        if ((e as Error)?.name !== 'AbortError') setMsg({ ok: false, text: 'This phone could not share the file. Use "Download PDF" and attach it in WhatsApp.' })
-      }
-      return
+    try {
+      await navigator.share({ files: [file], text: f.text })
+      setMsg({ ok: true, text: 'Shared. Check it was sent in WhatsApp.' })
+    } catch (e) {
+      if ((e as Error)?.name !== 'AbortError') setMsg({ ok: false, text: 'This phone could not share the file. Use "Download PDF" and attach it in WhatsApp.' })
     }
-    // PC (or a phone that cannot share files): download, then open the party's chat with the text.
+  }
+
+  /** Download the PDF and open the number's chat with the text, to attach it there (PC, or no office WhatsApp). */
+  function openChat() {
+    if (!f || !file) return
+    setMsg(null)
     saveFile(file)
-    const mobile = other || f.mobile
-    const to = mobile ? `91${mobile}` : ''
-    window.open(`https://wa.me/${to}?text=${encodeURIComponent(f.text)}`, '_blank', 'noopener')
+    window.open(`https://wa.me/${mobile ? `91${mobile}` : ''}?text=${encodeURIComponent(f.text)}`, '_blank', 'noopener')
     setMsg({ ok: true, text: `${file.name} is downloaded. In the WhatsApp chat, attach it (📎 → Document) and send.` })
   }
 
+  /** The office PC's WhatsApp sends the PDF itself. */
   function sendFromOffice() {
     start(async () => {
       setMsg(null)
       try {
-        const r = await sendBillsByWhatsApp(orderIds, other || null)
+        const r = await sendBillsByWhatsApp(orderIds, oneParty && changed ? mobile : null)
         if (!r.ok) { setMsg({ ok: false, text: r.error }); return }
+        const to = oneParty && mobile ? ` to +91 ${spaced(mobile)}` : ''
         const parts = [
-          r.queued.length ? `${r.queued.length} bill${r.queued.length === 1 ? '' : 's'} queued for the office WhatsApp${other ? ` to +91 ${other}` : ''}${r.test ? " (test: they go to the shop's own chat)" : ''}.` : '',
+          r.queued.length ? `Sending the PDF of ${r.queued.length === 1 ? `bill ${r.queued[0]}` : `${r.queued.length} bills`}${r.test ? " to the shop's own WhatsApp (test mode)" : to}. It goes in a few seconds while the office PC is on.` : '',
           r.waiting.length ? `Already waiting to go: ${r.waiting.join(', ')}.` : '',
           r.noMobile.length ? `No mobile number, not sent: ${r.noMobile.join(', ')}.` : '',
         ].filter(Boolean)
@@ -127,65 +136,84 @@ export function BillWhatsAppDialog({ orderIds, onClose }: { orderIds: number[]; 
     })
   }
 
+  function send(e?: FormEvent) {
+    e?.preventDefault()
+    if (!ready) return
+    if (office) sendFromOffice()
+    else if (canShareFile && !changed) void shareSheet()
+    else openChat()
+  }
+
+  const sendLabel = busy ? 'Sending…'
+    : office ? (oneParty ? `Send PDF${mobile ? ` to +91 ${spaced(mobile)}` : ''}` : `Send each bill to its party`)
+    : canShareFile && !changed ? 'Share PDF on WhatsApp'
+    : `Open chat${mobile ? ` with +91 ${spaced(mobile)}` : ''}`
+
   return (
     <>
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center sm:p-4" onClick={() => !busy && !linkPopup && onClose()}>
       <DialogKeys onClose={() => !busy && onClose()} />
-      <section role="dialog" aria-modal="true" aria-labelledby="wa-h" onClick={(e) => e.stopPropagation()}
+      <form role="dialog" aria-modal="true" aria-labelledby="wa-h" onClick={(e) => e.stopPropagation()} onSubmit={send} noValidate
         className="w-full max-w-md space-y-4 rounded-t-2xl border border-border bg-card p-5 shadow-2xl sm:rounded-2xl">
         <div className="flex items-center gap-3">
           <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"><MessageCircle className="h-4 w-4" aria-hidden /></span>
           <div className="min-w-0 flex-1">
             <h2 id="wa-h" className="text-base font-bold">{`WhatsApp ${n} bill${n === 1 ? '' : 's'}`}</h2>
-            <p className="truncate text-xs text-muted-foreground">{f ? `${f.fileName} · PDF` : msg ? 'Not ready' : 'Making the PDF…'}</p>
+            <p className="truncate text-xs text-muted-foreground" data-no-translate>{f ? f.fileName : msg ? 'Not ready' : 'Making the PDF…'}</p>
           </div>
           <button type="button" onClick={onClose} disabled={busy} aria-label="Close" className="flex h-9 w-9 items-center justify-center rounded-lg border border-border hover:bg-muted disabled:opacity-50"><X className="h-4 w-4" aria-hidden /></button>
         </div>
 
         {f && (
-          <div className="space-y-1 text-sm">
+          <div className="space-y-3 text-sm">
             {oneParty ? (
-              <>
-                <p><span className="font-semibold" data-no-translate>{f.party}</span>
-                  <span className={`text-muted-foreground ${otherOpen ? 'line-through' : ''}`}>{f.mobile ? ` · +91 ${f.mobile}` : ' · no mobile number saved'}</span>
-                  <button type="button" onClick={() => { setOtherOpen((o) => !o); setMsg(null) }} disabled={busy}
-                    className="ml-2 text-xs font-semibold text-emerald-700 underline underline-offset-2 disabled:opacity-50 dark:text-emerald-300">
-                    {otherOpen ? 'Use the saved number' : 'Send to another number'}
-                  </button></p>
-                {otherOpen && (
-                  <div className="space-y-1">
-                    <label htmlFor="wa-other" className="text-xs font-medium">Another mobile number (this time only)</label>
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm text-muted-foreground">+91</span>
-                      <input id="wa-other" autoFocus inputMode="tel" autoComplete="off" value={otherTyped} disabled={busy}
-                        onChange={(e) => setOtherTyped(e.target.value.replace(/[^\d+\s-]/g, '').slice(0, 16))}
-                        placeholder="10-digit mobile" aria-invalid={otherBad}
-                        className={`h-10 w-full rounded-lg border bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring ${otherBad ? 'border-red-500' : 'border-border'}`} />
-                    </div>
-                    <p className={`text-xs ${otherBad ? 'text-red-600 dark:text-red-400' : 'text-muted-foreground'}`}>
-                      {otherBad ? 'Enter a 10-digit mobile number (starting 6, 7, 8 or 9).' : 'The party\'s saved number does not change.'}
-                    </p>
-                  </div>
-                )}
-              </>
+              <div className="space-y-1.5">
+                <p className="font-semibold" data-no-translate>{f.party}</p>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="wa-mobile" className="text-xs font-medium">WhatsApp number</label>
+                  {changed && f.mobile && (
+                    <button type="button" onClick={() => { setTyped(f.mobile); setMsg(null) }} disabled={busy}
+                      className="text-xs font-semibold text-emerald-700 underline underline-offset-2 disabled:opacity-50 dark:text-emerald-300">
+                      {`Use saved +91 ${spaced(f.mobile)}`}
+                    </button>
+                  )}
+                </div>
+                <div className={`flex h-11 items-center rounded-lg border bg-background focus-within:ring-2 focus-within:ring-ring ${bad ? 'border-red-500' : 'border-border'}`}>
+                  <span className="shrink-0 whitespace-nowrap pl-3 pr-1.5 text-sm text-muted-foreground">+91</span>
+                  <input id="wa-mobile" autoFocus={!f.mobile} inputMode="tel" autoComplete="off" value={typed} disabled={busy}
+                    onChange={(e) => { setTyped(e.target.value.replace(/[^\d+\s-]/g, '').slice(0, 16)); setMsg(null) }}
+                    placeholder="10-digit mobile" aria-invalid={bad} aria-describedby="wa-mobile-hint"
+                    className="h-full w-full min-w-0 rounded-r-lg bg-transparent pr-3 text-base tabular-nums focus:outline-none" />
+                </div>
+                <p id="wa-mobile-hint" className={`text-xs ${bad ? 'text-red-600 dark:text-red-400' : 'text-muted-foreground'}`}>
+                  {bad ? 'Enter a 10-digit mobile number (starting 6, 7, 8 or 9).'
+                    : !typed.trim() ? (f.mobile ? 'Type the number to send to.' : 'No mobile number saved for this party. Type one.')
+                    : changed ? (f.mobile ? 'Changed for this send only. The party\'s saved number stays the same.' : 'Used for this send only (not saved on the party).')
+                    : 'The party\'s saved number. Change it to send somewhere else.'}
+                </p>
+              </div>
             ) : (
-              <p className="rounded-lg bg-amber-500/15 px-3 py-2 text-amber-800 dark:text-amber-200">{`These bills are for ${f.parties} parties. To share, tick one party's bills.${f.auto.on ? ' "Send from office WhatsApp" sends each bill to its own party.' : ''}`}</p>
+              <p className="rounded-lg bg-amber-500/15 px-3 py-2 text-amber-800 dark:text-amber-200">{`These bills are for ${f.parties} parties.${office ? ' Send sends each bill to its own party\'s saved number.' : ' To share, tick one party\'s bills.'}`}</p>
             )}
-            <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-lg bg-muted/60 px-3 py-2 font-sans text-xs text-muted-foreground" data-no-translate>{f.text}</pre>
+            {office && !f.auto.toParties && (
+              <p className="rounded-lg bg-amber-500/15 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">Test mode (Master → Settings): the office WhatsApp sends bills to the shop&apos;s own chat, not to parties.</p>
+            )}
+            <pre className="max-h-28 overflow-auto whitespace-pre-wrap rounded-lg bg-muted/60 px-3 py-2 font-sans text-xs text-muted-foreground" data-no-translate>{f.text}</pre>
           </div>
         )}
 
         {msg && <p role="status" className={`rounded-lg px-3 py-2 text-sm ${msg.ok ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200' : 'bg-red-500/15 text-red-700 dark:text-red-300'}`}>{msg.text}</p>}
 
         <div className="space-y-2">
-          <button data-primary type="button" onClick={share} disabled={!file || !oneParty || busy || otherMissing}
+          <button data-primary type="submit" disabled={!ready}
             className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-50">
-            <Share2 className="h-4 w-4" aria-hidden />{phone && !other ? 'Share on WhatsApp' : other ? `Open chat with +91 ${other}` : 'Open WhatsApp chat'}
+            {office ? <Send className="h-4 w-4" aria-hidden /> : <Share2 className="h-4 w-4" aria-hidden />}{sendLabel}
           </button>
-          {f?.auto.on && (
-            <button type="button" onClick={sendFromOffice} disabled={busy || otherMissing}
-              className="flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-emerald-600/50 text-sm font-bold text-emerald-700 hover:bg-emerald-500/10 disabled:opacity-50 dark:text-emerald-300">
-              <Send className="h-4 w-4" aria-hidden />{busy ? 'Queuing…' : `Send from office WhatsApp${f.auto.toParties ? '' : ' (test)'}`}
+          {/* With the office WhatsApp, the biller can still send it from this phone / WhatsApp Web. */}
+          {office && oneParty && (
+            <button type="button" onClick={() => (canShareFile && !changed ? void shareSheet() : openChat())} disabled={!file || busy || !mobile}
+              className="flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-emerald-600/50 text-sm font-semibold text-emerald-700 hover:bg-emerald-500/10 disabled:opacity-50 dark:text-emerald-300">
+              <Share2 className="h-4 w-4" aria-hidden />{canShareFile && !changed ? 'Share from this phone instead' : 'Open the chat myself instead'}
             </button>
           )}
           <button type="button" onClick={() => file && saveFile(file)} disabled={!file}
@@ -193,11 +221,22 @@ export function BillWhatsAppDialog({ orderIds, onClose }: { orderIds: number[]; 
             <Download className="h-4 w-4" aria-hidden />Download PDF
           </button>
         </div>
-        {f && !phone && oneParty && <p className="text-xs text-muted-foreground">On a PC the PDF is downloaded and the chat opens; attach the PDF there. On a phone, Share puts the PDF straight into WhatsApp.</p>}
-      </section>
+        {f && oneParty && (
+          <p className="text-xs text-muted-foreground">
+            {office ? 'Send: the office WhatsApp sends the PDF with this text by itself.'
+              : canShareFile && !changed ? 'Share puts the PDF straight into WhatsApp: pick the party\'s chat and send.'
+              : 'The PDF is downloaded and the chat opens; attach the PDF there (📎 → Document).'}
+          </p>
+        )}
+      </form>
     </div>
     {/* Beside the dialog, not inside it: a tap outside the popup must not close the dialog too. */}
     {linkPopup && <WhatsAppLinkPopup what="The bills" onClose={() => setLinkPopup(false)} />}
     </>
   )
+}
+
+/** 9825012345 → "98250 12345" */
+function spaced(m: string): string {
+  return m.length === 10 ? `${m.slice(0, 5)} ${m.slice(5)}` : m
 }

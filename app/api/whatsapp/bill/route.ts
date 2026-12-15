@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { db, withDbRetry } from '@/lib/db'
 import { BillFileError, billFileName, billPdfs, loadBillsForFile, loadFileSettings } from '@/lib/billing/bill-files'
+import { attachmentHeader } from '@/lib/billing/bill-file-name'
 import { billMessageOrder } from '@/lib/payments/whatsapp'
 import { noStore, senderDenied } from '@/lib/payments/whatsapp-route'
 
@@ -20,7 +21,7 @@ export async function GET(req: Request) {
     const [bills, { template }] = await withDbRetry(() => Promise.all([loadBillsForFile(db, [orderId]), loadFileSettings(db)]))
     const [pdf] = await billPdfs(bills, template)
     return new NextResponse(Buffer.from(pdf), {
-      headers: { ...noStore, 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${billFileName(bills)}"` },
+      headers: { ...noStore, 'Content-Type': 'application/pdf', 'Content-Disposition': attachmentHeader(billFileName(bills)) },
     })
   } catch (e) {
     // Cancelled or emptied since it was queued: the PC gives it up (410) instead of trying again.
