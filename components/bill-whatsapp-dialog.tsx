@@ -17,6 +17,7 @@ import { Download, MessageCircle, Send, Share2, X } from 'lucide-react'
 import { getBillFile, sendBillsByWhatsApp, type BillFile } from '@/app/actions/bill-share'
 import { indianMobile } from '@/lib/payments/mobile'
 import { DialogKeys } from '@/components/dialog-keys'
+import { WhatsAppLinkPopup } from '@/components/whatsapp-link-popup'
 
 const NET_ERROR = 'Could not reach the server. Check the connection and try again.'
 
@@ -61,6 +62,7 @@ export function BillWhatsAppDialog({ orderIds, onClose }: { orderIds: number[]; 
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [busy, start] = useTransition()
   const [phone] = useState(isPhone)
+  const [linkPopup, setLinkPopup] = useState(false)
   const [otherOpen, setOtherOpen] = useState(false)
   const [otherTyped, setOtherTyped] = useState('')
   // Only while the box is open: closing it goes back to the party's own number.
@@ -119,12 +121,15 @@ export function BillWhatsAppDialog({ orderIds, onClose }: { orderIds: number[]; 
           r.noMobile.length ? `No mobile number, not sent: ${r.noMobile.join(', ')}.` : '',
         ].filter(Boolean)
         setMsg({ ok: r.queued.length > 0 || r.waiting.length > 0, text: parts.join(' ') || 'Nothing to send.' })
+        // The office WhatsApp is logged out: show its QR now (owner, 15 Dec 2026). The bills wait in the queue.
+        if (!r.linked && (r.queued.length > 0 || r.waiting.length > 0)) setLinkPopup(true)
       } catch { setMsg({ ok: false, text: NET_ERROR }) }
     })
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center sm:p-4" onClick={() => !busy && onClose()}>
+    <>
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center sm:p-4" onClick={() => !busy && !linkPopup && onClose()}>
       <DialogKeys onClose={() => !busy && onClose()} />
       <section role="dialog" aria-modal="true" aria-labelledby="wa-h" onClick={(e) => e.stopPropagation()}
         className="w-full max-w-md space-y-4 rounded-t-2xl border border-border bg-card p-5 shadow-2xl sm:rounded-2xl">
@@ -191,5 +196,8 @@ export function BillWhatsAppDialog({ orderIds, onClose }: { orderIds: number[]; 
         {f && !phone && oneParty && <p className="text-xs text-muted-foreground">On a PC the PDF is downloaded and the chat opens; attach the PDF there. On a phone, Share puts the PDF straight into WhatsApp.</p>}
       </section>
     </div>
+    {/* Beside the dialog, not inside it: a tap outside the popup must not close the dialog too. */}
+    {linkPopup && <WhatsAppLinkPopup what="The bills" onClose={() => setLinkPopup(false)} />}
+    </>
   )
 }

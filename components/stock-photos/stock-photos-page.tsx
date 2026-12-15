@@ -18,6 +18,7 @@ import { cancelPhotosNowAction, getStockPhotos, savePhotoSettingsAction, sendPho
 import { ALL_PICKS, SHOWS, hasPicks, pickItems, pickMenu, picksText, type Facet, type PhotoPicks, type StockPhotoItem } from '@/lib/stock-photos/model'
 import type { PhotoPanel, PhotoSettings } from '@/lib/stock-photos/settings'
 import { drawCard } from './draw-card'
+import { WhatsAppLinkPopup } from '@/components/whatsapp-link-popup'
 
 const PART = 30
 const btn = 'flex h-9 items-center gap-1.5 rounded-lg border border-border px-3 text-sm font-semibold hover:bg-muted disabled:opacity-50'
@@ -303,6 +304,8 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
   const [busy, setBusy] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [groupQuery, setGroupQuery] = useState('')
+  // The office WhatsApp is logged out: its QR pops up (owner, 15 Dec 2026) on "Send now", or from the status.
+  const [linkPopup, setLinkPopup] = useState(false)
   useEffect(() => { setForm(panel?.settings ?? null) }, [panel])
 
   if (!panel || !form) {
@@ -335,7 +338,9 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="flex items-center gap-2 text-sm font-semibold"><Send className="h-4 w-4" />Office PC → WhatsApp groups</h2>
         <p className="text-xs text-muted-foreground">
-          WhatsApp on the office PC: <b className={panel.connected ? 'text-emerald-600' : 'text-amber-600'}>{panel.connected ? 'connected' : 'not connected'}</b>
+          WhatsApp on the office PC: {panel.connected
+            ? <b className="text-emerald-600">connected</b>
+            : <button type="button" onClick={() => setLinkPopup(true)} className="font-bold text-amber-600 underline underline-offset-2">not connected — link it</button>}
           {' · '}last full list {when(panel.runs.fullAt)} · last new arrivals {when(panel.runs.newAt)}
         </p>
       </div>
@@ -403,11 +408,16 @@ function OfficePanel({ panel, picks, onChanged }: { panel: PhotoPanel | null; pi
               <button type="button" className={btn} disabled={busy != null} onClick={() => void run('cancel', cancelPhotosNowAction, 'Taken back.')}>Take back</button>
             </>
           : <button type="button" className={btn} disabled={busy != null || !hasPicks(picks) || panel.settings.groups.length === 0}
-              onClick={() => void run('now', () => sendPhotosNowAction(picks), 'Sent to the office PC. It posts them to the groups in sending hours, a few seconds apart.')}>
+              onClick={() => void run('now', async () => {
+                const r = await sendPhotosNowAction(picks)
+                if (r.ok && !panel.connected) setLinkPopup(true)
+                return r
+              }, 'Sent to the office PC. It posts them to the groups in sending hours, a few seconds apart.')}>
               <Send className="h-4 w-4" />Send this choice to the groups now
             </button>}
         {panel.settings.groups.length === 0 && !panel.request && <span className="text-xs text-muted-foreground">Choose and save the groups first.</span>}
       </div>
+      {linkPopup && <WhatsAppLinkPopup what="The photos" onClose={() => { setLinkPopup(false); onChanged() }} />}
     </section>
   )
 }

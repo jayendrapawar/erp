@@ -21,6 +21,7 @@ import { audit } from '@/lib/audit'
 import { BillFileError, billCaption, billFileName, billPdfs, loadBillsForFile, loadFileSettings, mergePdfs } from '@/lib/billing/bill-files'
 import { queueBillWhatsApp, wakeWhatsAppSender, whatsappEnabled } from '@/lib/payments/whatsapp'
 import { indianMobile, otherMobileFor } from '@/lib/payments/mobile'
+import { whatsappLinked } from '@/lib/settings/messages'
 
 /** Production builds hide a thrown error's text, so problems come back as { ok: false, error }. */
 type Result<T> = ({ ok: true } & T) | { ok: false; error: string }
@@ -67,14 +68,15 @@ export async function getBillFile(orderIds: number[]): Promise<Result<BillFile>>
   }
 }
 
-export async function sendBillsByWhatsApp(orderIds: number[], otherMobile?: string | null): Promise<Result<{ queued: string[]; waiting: string[]; noMobile: string[]; test: boolean }>> {
+export async function sendBillsByWhatsApp(orderIds: number[], otherMobile?: string | null): Promise<Result<{ queued: string[]; waiting: string[]; noMobile: string[]; test: boolean; linked: boolean }>> {
   const u = await requireAnyRole('biller', 'admin', 'accountant')
   if (!whatsappEnabled()) return { ok: false, error: 'The office WhatsApp is not set up. Use "Share" instead.' }
   const typed = String(otherMobile ?? '').trim()
   const other = typed ? indianMobile(typed) : ''
   if (typed && !other) return { ok: false, error: 'Enter a 10-digit mobile number (starting 6, 7, 8 or 9).' }
   try {
-    const [loaded, { template, messages }] = await Promise.all([loadBillsForFile(db, orderIds), loadFileSettings(db)])
+    // linked: the office WhatsApp is connected; not = the screen pops up its QR (whatsapp-link-popup).
+    const [loaded, { template, messages }, linked] = await Promise.all([loadBillsForFile(db, orderIds), loadFileSettings(db), whatsappLinked(db)])
     const o = otherMobileFor(other, loaded.map((b) => b.partyKey))
     if (!o.ok) return { ok: false, error: o.error }
     const bills = o.mobile ? loaded.map((b) => ({ ...b, mobile: o.mobile! })) : loaded
@@ -91,7 +93,7 @@ export async function sendBillsByWhatsApp(orderIds: number[], otherMobile?: stri
       })
       after(() => wakeWhatsAppSender(db))
     }
-    return { ok: true, queued: no(r.queued), waiting: no(r.waiting), noMobile: noMobile.map((b) => `${b.no} (${b.party})`), test }
+    return { ok: true, queued: no(r.queued), waiting: no(r.waiting), noMobile: noMobile.map((b) => `${b.no} (${b.party})`), test, linked }
   } catch (e) {
     return failure(e, 'Not sent. Try again.')
   }
