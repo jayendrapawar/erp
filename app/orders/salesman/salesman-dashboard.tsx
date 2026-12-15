@@ -10,7 +10,7 @@ import { cleanArticleNotes, noteFor, noteKey, noteLabel, type ArticleNote, type 
 import { useState, useTransition, useRef, useEffect, useMemo, useId, useCallback, forwardRef, useImperativeHandle, Fragment } from 'react'
 import { useAutoRefresh } from '@/lib/use-auto-refresh'
 import { StatusPill, ChangeTag, fmt, PageHeader, StatButton, SegTabs, SidePanel, isInProgress, type SegTab } from '../_components/shared'
-import { createOrder, updateOrder, cancelOrder, getOlderSalesmanOrders, getSalesmanOrderWithItems, matchOrderToBill, setOrderBillAs } from '@/app/actions/orders'
+import { createOrder, updateOrder, cancelOrder, getOlderSalesmanOrders, getSalesmanOrders, getSalesmanOrderWithItems, matchOrderToBill, setOrderBillAs } from '@/app/actions/orders'
 import type { DirectBillCandidate } from '@/lib/billing/order-match'
 import { askConfirm } from '@/components/confirm-dialog'
 import { BillingScannerPage } from '@/components/billing-scanner-page'
@@ -882,14 +882,19 @@ export function SalesmanDashboard({ orders: recentOrders, userName, userId, embe
   // Orders this screen just saved, as the server returned them: shown at once, until the refreshed
   // list (same id, same or newer update time) takes over. Never a guess — always the saved row.
   const [saved, setSaved] = useState<ExistingOrder[]>([])
+  // The list as last loaded by the live refresh (only the orders, never the page or the catalogue —
+  // audit PERF-01). A newer list from the page (after a save) replaces it.
+  const [fresh, setFresh] = useState<ExistingOrder[] | null>(null)
+  useEffect(() => { setFresh(null) }, [recentOrders])
+  const baseOrders = fresh ?? recentOrders
   const orders = useMemo(() => {
     const byId = new Map<number, ExistingOrder>()
-    for (const o of [...recentOrders, ...older, ...saved]) {
+    for (const o of [...baseOrders, ...older, ...saved]) {
       const p = byId.get(o.id)
       if (!p || new Date(o.updatedAt).getTime() > new Date(p.updatedAt).getTime()) byId.set(o.id, o)
     }
     return [...byId.values()]
-  }, [recentOrders, older, saved])
+  }, [baseOrders, older, saved])
   const [notice, setNotice] = useState('')
   useEffect(() => {
     if (!notice) return
@@ -915,7 +920,7 @@ export function SalesmanDashboard({ orders: recentOrders, userName, userId, embe
     // Continue after the oldest order that is closed or recent (or already loaded as older). An open
     // order older than 60 days is on the first page too, but starting after it would skip history.
     const line = Date.now() - 60 * 86_400_000
-    const from = [...recentOrders.filter(o => ['delivered', 'cancelled'].includes(o.status) || new Date(o.orderedAt).getTime() >= line), ...older]
+    const from = [...baseOrders.filter(o => ['delivered', 'cancelled'].includes(o.status) || new Date(o.orderedAt).getTime() >= line), ...older]
       .sort((a, b) => new Date(a.orderedAt).getTime() - new Date(b.orderedAt).getTime() || a.id - b.id)[0]
     setOlderState('loading')
     try {
@@ -925,7 +930,7 @@ export function SalesmanDashboard({ orders: recentOrders, userName, userId, embe
     } catch {
       setOlderState('error')
     }
-  }, [recentOrders, older])
+  }, [baseOrders, older])
   // The catalogue as given: loaded on the server by the page, or by the admin hub from its browser
   // copy (lib/use-catalogue-cache.ts). Never swapped here for an older saved copy (24 Nov 2026).
   const catalogue = serverCatalogue
@@ -938,13 +943,15 @@ export function SalesmanDashboard({ orders: recentOrders, userName, userId, embe
   // order reloads to All Orders (its list).
   useUrlScreen('salesman', view === 'detail' ? 'list' : view, (v) => goTo(v), SALESMAN_VIEWS, 'new')
 
-  // ── Auto-refresh (All Orders stays live) ──
+  // ── Live list (All Orders): only the order list is loaded, while the list is on screen and someone
+  // is using the phone (lib/use-auto-refresh.ts; audit PERF-01, 15 Dec 2026). In the admin hub the
+  // hub's own one-tab loader is used instead.
   const [lastRefreshed, setLastRefreshed] = useState<Date>(() => new Date())
-  const { refresh: rawRefresh } = useAutoRefresh(30_000)
-  const refresh = useCallback(() => {
-    rawRefresh()
+  const loadList = useCallback(async () => {
+    setFresh(await getSalesmanOrders() as ExistingOrder[])
     setLastRefreshed(new Date())
-  }, [rawRefresh])
+  }, [])
+  const { refresh } = useAutoRefresh(loadList, { enabled: view === 'list' })
   // Update lastRefreshed whenever orders prop changes (server pushed new data)
   useEffect(() => { setLastRefreshed(new Date()) }, [orders])
 
